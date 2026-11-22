@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   FilePlus2,
   Lock,
+  PackageCheck,
   Plus,
   Printer,
   Trash2,
@@ -23,9 +24,11 @@ import {
   calculateInvoiceTotals,
   formatInvoiceNumber,
   getAvailablePaymentModes,
+  getSellingModeOptions,
   InvoiceLineItem,
   recalculateInvoiceLine,
   SavedInvoiceRecord,
+  SellingUnitMode,
   validateAndBuildInvoice,
 } from "./NewInvoice.logic";
 
@@ -58,6 +61,9 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
 
   const [warehouseId, setWarehouseId] = useState<string>(initialWhId);
   const [selectedCatalogId, setSelectedCatalogId] = useState<string>("");
+  const [selectedSellingMode, setSelectedSellingMode] =
+    useState<SellingUnitMode>("base");
+  const [quickQty, setQuickQty] = useState<number>(1);
   const [customerName, setCustomerName] = useState<string>("");
   const [customerPhone, setCustomerPhone] = useState<string>("");
   const [salesAgentId, setSalesAgentId] = useState<string>(
@@ -97,6 +103,43 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     }
   }, [catalog, selectedCatalogId]);
 
+  const selectedItem = useMemo(
+    () => catalog.find((c) => c.id === selectedCatalogId) ?? null,
+    [catalog, selectedCatalogId]
+  );
+
+  const sellingOptions = useMemo(() => {
+    if (!selectedItem) {
+      return [{ mode: "base" as SellingUnitMode, label: "pcs", multiplier: 1 }];
+    }
+    return getSellingModeOptions(selectedItem);
+  }, [selectedItem]);
+
+  useEffect(() => {
+    const valid = sellingOptions.some((opt) => opt.mode === selectedSellingMode);
+    if (!valid) {
+      setSelectedSellingMode(sellingOptions[0]?.mode || "base");
+    }
+  }, [sellingOptions, selectedSellingMode]);
+
+  const activeSellingOption = useMemo(
+    () =>
+      sellingOptions.find((opt) => opt.mode === selectedSellingMode) ??
+      sellingOptions[0],
+    [sellingOptions, selectedSellingMode]
+  );
+
+  const selectedItemStock = useMemo(() => {
+    if (!selectedItem) return 0;
+    return getItemTotalStock(selectedItem, warehouseId);
+  }, [selectedItem, warehouseId]);
+
+  const previewUnitPrice = useMemo(() => {
+    if (!selectedItem) return 0;
+    const basePrice = Number(selectedItem.salePrice || 0);
+    return Number((basePrice * (activeSellingOption?.multiplier ?? 1)).toFixed(2));
+  }, [selectedItem, activeSellingOption]);
+
   const totals = useMemo(
     () => calculateInvoiceTotals(lines, settings),
     [lines, settings]
@@ -106,6 +149,9 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     () => formatInvoiceNumber(settings, warehouseId),
     [settings, warehouseId]
   );
+
+  const currencySymbol = settings.billing?.currencySymbol || "Rs.";
+  const totalTax = totals.salesTaxAmount + totals.withholdingAmount;
 
   const blockIfLocked = (actionLabel: string) => {
     if (!locked) return false;
@@ -127,26 +173,50 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
       return;
     }
 
+    const addQty = Math.max(1, Number(quickQty || 1));
+    const chosenMode = activeSellingOption?.mode || "base";
+
     setLines((prev) => {
-      const existingIndex = prev.findIndex((l) => l.itemId === picked.id);
+      const existingIndex = prev.findIndex(
+        (l) =>
+          l.itemId === picked.id && (l.sellingMode || "base") === chosenMode
+      );
       if (existingIndex >= 0) {
         return prev.map((line, idx) =>
           idx === existingIndex
-            ? recalculateInvoiceLine(line, { qty: line.qty + 1 })
+            ? recalculateInvoiceLine(line, { qty: line.qty + addQty })
             : line
         );
       }
       return [
         ...prev,
-        buildInvoiceLineFromCatalog(picked, warehouseId, settings, 1),
+        buildInvoiceLineFromCatalog(
+          picked,
+          warehouseId,
+          settings,
+          addQty,
+          chosenMode
+        ),
       ];
     });
+    setQuickQty(1);
     setFeedback(null);
   };
 
   const handleLineChange = (
     lineId: string,
-    patch: Partial<Pick<InvoiceLineItem, "qty" | "unitPrice" | "discountPercent">>
+    patch: Partial<
+      Pick<
+        InvoiceLineItem,
+        | "qty"
+        | "unitPrice"
+        | "discountPercent"
+        | "sellingMode"
+        | "unit"
+        | "packLabel"
+        | "packMultiplier"
+      >
+    >
   ) => {
     if (blockIfLocked("edit invoice items")) return;
     setLines((prev) =>
@@ -154,6 +224,33 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         line.id === lineId ? recalculateInvoiceLine(line, patch) : line
       )
     );
+  };
+
+  const handleLineModeChange = (lineId: string, nextMode: SellingUnitMode) => {
+    if (blockIfLocked("change item unit")) return;
+    const targetLine = lines.find((l) => l.id === lineId);
+    if (!targetLine) return;
+
+    const catItem = catalog.find((c) => c.id === targetLine.itemId);
+    const options = catItem
+      ? getSellingModeOptions(catItem)
+      : [{ mode: "base" as SellingUnitMode, label: targetLine.unit, multiplier: 1 }];
+    const pickedOption = options.find((o) => o.mode === nextMode) ?? options[0];
+
+    const baseRate =
+      catItem && catItem.salePrice !== undefined
+        ? Number(catItem.salePrice || 0)
+        : targetLine.unitPrice / Math.max(0.0001, targetLine.packMultiplier || 1);
+
+    const nextUnitPrice = Number((baseRate * pickedOption.multiplier).toFixed(2));
+
+    handleLineChange(lineId, {
+      sellingMode: pickedOption.mode,
+      unit: pickedOption.label,
+      packLabel: pickedOption.label,
+      packMultiplier: pickedOption.multiplier,
+      unitPrice: nextUnitPrice,
+    });
   };
 
   const handleRemoveLine = (lineId: string) => {
@@ -191,13 +288,14 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
 
     setFeedback({
       type: "success",
-      message: `Invoice ${result.invoice.invoiceNumber} saved (${result.invoice.totals.grandTotal.toLocaleString()}).`,
+      message: `Invoice ${result.invoice.invoiceNumber} saved (${currencySymbol} ${result.invoice.totals.grandTotal.toLocaleString()}).`,
     });
 
     setLines([]);
     setCustomerName("");
     setCustomerPhone("");
     setNotes("");
+    setQuickQty(1);
 
     if (shouldPrint && typeof window !== "undefined") {
       window.print();
@@ -210,7 +308,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         backgroundColor: "var(--sbt-page-bg)",
         color: "var(--sbt-text-main)",
       }}
-      className="h-full w-full flex flex-col gap-2.5 overflow-hidden"
+      className="h-full w-full flex flex-col gap-2 overflow-hidden"
     >
       {/* Lock Banner */}
       {locked && (
@@ -258,26 +356,28 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
           <button
             type="button"
             onClick={() => setFeedback(null)}
-            className="text-[11px] underline cursor-pointer"
+            className="text-[11px] font-medium underline cursor-pointer"
           >
             Dismiss
           </button>
         </div>
       )}
 
-      {/* Top Invoice Header & Item Picker */}
+      {/* Top Invoice Voucher Header */}
       <div
         style={{
           backgroundColor: "var(--sbt-card-bg)",
           border: "1px solid var(--sbt-border)",
           borderRadius: "var(--sbt-card-radius)",
         }}
-        className="p-2.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 items-end shrink-0"
+        className="relative overflow-hidden p-2.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 items-end shrink-0"
       >
+        <span className="absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-sky-500/40 via-sky-400 to-indigo-500/40" />
+
         <div className="flex flex-col gap-1">
           <span
             style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px]"
+            className="text-[10px] font-semibold uppercase tracking-wider"
           >
             Invoice #
           </span>
@@ -286,8 +386,9 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               backgroundColor: "var(--sbt-subtle-bg)",
               border: "1px solid var(--sbt-border)",
               borderRadius: "var(--sbt-input-radius)",
+              color: "var(--sbt-primary)",
             }}
-            className="px-2.5 py-1.5 text-xs font-mono font-semibold"
+            className="px-2.5 py-1.5 text-xs font-mono font-bold tabular-nums"
           >
             {invoiceNoPreview}
           </div>
@@ -296,7 +397,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         <div className="flex flex-col gap-1">
           <span
             style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px]"
+            className="text-[10px] font-semibold uppercase tracking-wider"
           >
             Warehouse
           </span>
@@ -319,7 +420,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         <div className="flex flex-col gap-1">
           <span
             style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px]"
+            className="text-[10px] font-semibold uppercase tracking-wider"
           >
             Customer Name
           </span>
@@ -335,14 +436,14 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               border: "1px solid var(--sbt-border)",
               borderRadius: "var(--sbt-input-radius)",
             }}
-            className="px-2.5 py-1.5 text-xs outline-none disabled:opacity-50"
+            className="px-2.5 py-1.5 text-xs outline-none transition focus:border-sky-500/60 disabled:opacity-50"
           />
         </div>
 
         <div className="flex flex-col gap-1">
           <span
             style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px]"
+            className="text-[10px] font-semibold uppercase tracking-wider"
           >
             Phone / WhatsApp
           </span>
@@ -358,14 +459,14 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               border: "1px solid var(--sbt-border)",
               borderRadius: "var(--sbt-input-radius)",
             }}
-            className="px-2.5 py-1.5 text-xs outline-none disabled:opacity-50"
+            className="px-2.5 py-1.5 text-xs font-mono outline-none transition focus:border-sky-500/60 disabled:opacity-50"
           />
         </div>
 
         <div className="flex flex-col gap-1">
           <span
             style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px]"
+            className="text-[10px] font-semibold uppercase tracking-wider"
           >
             Payment Mode
           </span>
@@ -384,7 +485,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         <div className="flex flex-col gap-1">
           <span
             style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px]"
+            className="text-[10px] font-semibold uppercase tracking-wider"
           >
             Salesman / Agency
           </span>
@@ -404,53 +505,121 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         </div>
       </div>
 
-      {/* Add Item Row */}
+      {/* Smart Retail Item Quick-Picker Bar */}
       <div
         style={{
           backgroundColor: "var(--sbt-card-bg)",
           border: "1px solid var(--sbt-border)",
           borderRadius: "var(--sbt-card-radius)",
         }}
-        className="p-2 flex flex-wrap items-center gap-2 shrink-0"
+        className="p-2 flex flex-wrap items-center justify-between gap-2 shrink-0"
       >
-        <select
-          aria-label="Select Item for Invoice"
-          value={selectedCatalogId}
-          onChange={(e) => setSelectedCatalogId(e.target.value)}
-          disabled={locked}
-          style={{
-            backgroundColor: "var(--sbt-input-bg)",
-            color: "var(--sbt-text-main)",
-            border: "1px solid var(--sbt-border)",
-            borderRadius: "var(--sbt-input-radius)",
-          }}
-          className="flex-1 min-w-[220px] px-2.5 py-1.5 text-xs outline-none disabled:opacity-50"
-        >
-          {catalog.length === 0 ? (
-            <option value="">No items in inventory</option>
-          ) : (
-            catalog.map((item) => {
-              const stock = getItemTotalStock(item, warehouseId);
-              return (
-                <option key={item.id} value={item.id}>
-                  {item.sku} — {item.name}
-                  {item.urduName ? ` (${item.urduName})` : ""} | Stock: {stock}{" "}
-                  {item.unit || "pcs"} | Rs. {item.salePrice || 0}
-                </option>
-              );
-            })
-          )}
-        </select>
+        <div className="flex flex-1 min-w-[240px] items-center gap-2">
+          <select
+            aria-label="Select Item for Invoice"
+            value={selectedCatalogId}
+            onChange={(e) => setSelectedCatalogId(e.target.value)}
+            disabled={locked}
+            style={{
+              backgroundColor: "var(--sbt-input-bg)",
+              color: "var(--sbt-text-main)",
+              border: "1px solid var(--sbt-border)",
+              borderRadius: "var(--sbt-input-radius)",
+            }}
+            className="flex-1 min-w-[180px] px-2.5 py-1.5 text-xs outline-none transition focus:border-sky-500/60 disabled:opacity-50"
+          >
+            {catalog.length === 0 ? (
+              <option value="">No items in inventory</option>
+            ) : (
+              catalog.map((item) => {
+                const stock = getItemTotalStock(item, warehouseId);
+                return (
+                  <option key={item.id} value={item.id}>
+                    {item.sku} — {item.name}
+                    {item.urduName ? ` (${item.urduName})` : ""} | Stock: {stock}{" "}
+                    {item.unit || "pcs"} | {currencySymbol} {item.salePrice || 0}
+                  </option>
+                );
+              })
+            )}
+          </select>
 
-        <ActionButton
-          variant="primary"
-          onClick={handleAddLine}
-          disabled={locked || catalog.length === 0}
-          icon={<Plus className="h-3.5 w-3.5" />}
-          className="px-3 py-1.5 text-xs"
-        >
-          <span>Add Item</span>
-        </ActionButton>
+          {selectedItem && (
+            <div
+              style={{
+                backgroundColor: "var(--sbt-subtle-bg)",
+                border: "1px solid var(--sbt-border)",
+              }}
+              className="hidden xl:flex items-center gap-2 px-2.5 py-1 rounded-lg text-[11px] shrink-0"
+            >
+              <PackageCheck
+                className={`h-3.5 w-3.5 ${
+                  selectedItemStock > 0 ? "text-emerald-400" : "text-rose-400"
+                }`}
+              />
+              <span className="font-mono font-semibold tabular-nums">
+                {selectedItemStock} {selectedItem.unit || "pcs"}
+              </span>
+              <span style={{ color: "var(--sbt-text-muted)" }}>•</span>
+              <span className="font-mono font-semibold tabular-nums text-sky-400">
+                {currencySymbol} {previewUnitPrice.toLocaleString()} /{" "}
+                {activeSellingOption?.label || selectedItem.unit || "pcs"}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <select
+            aria-label="Selling Unit Mode"
+            value={selectedSellingMode}
+            onChange={(e) =>
+              setSelectedSellingMode(e.target.value as SellingUnitMode)
+            }
+            disabled={locked || !selectedItem}
+            style={{
+              backgroundColor: "var(--sbt-input-bg)",
+              color: "var(--sbt-text-main)",
+              border: "1px solid var(--sbt-border)",
+              borderRadius: "var(--sbt-input-radius)",
+            }}
+            className="px-2 py-1.5 text-xs font-medium outline-none disabled:opacity-50"
+          >
+            {sellingOptions.map((opt) => (
+              <option key={opt.mode} value={opt.mode}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          <input
+            type="number"
+            min={1}
+            aria-label="Quantity to add"
+            value={quickQty}
+            disabled={locked}
+            onChange={(e) =>
+              setQuickQty(Math.max(1, Number(e.target.value) || 1))
+            }
+            style={{
+              backgroundColor: "var(--sbt-input-bg)",
+              color: "var(--sbt-text-main)",
+              border: "1px solid var(--sbt-border)",
+              borderRadius: "var(--sbt-input-radius)",
+            }}
+            className="w-16 px-2 py-1.5 text-right font-mono text-xs tabular-nums outline-none disabled:opacity-50"
+          />
+
+          <ActionButton
+            variant="primary"
+            onClick={handleAddLine}
+            disabled={locked || catalog.length === 0}
+            icon={<Plus className="h-3.5 w-3.5" />}
+            className="px-3 py-1.5 text-xs font-semibold"
+          >
+            <span>Add Item</span>
+          </ActionButton>
+        </div>
       </div>
 
       {/* Invoice Line Items Table */}
@@ -460,144 +629,218 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
           border: "1px solid var(--sbt-border)",
           borderRadius: "var(--sbt-card-radius)",
         }}
-        className="flex-1 min-h-0 overflow-auto"
+        className="flex-1 min-h-0 flex flex-col overflow-hidden"
       >
-        <table className="w-full text-left border-collapse text-xs">
-          <thead
+        <div
+          style={{ borderBottom: "1px solid var(--sbt-border)" }}
+          className="px-3 py-1.5 flex items-center justify-between text-xs shrink-0"
+        >
+          <span className="font-bold tracking-tight">Invoice Line Items</span>
+          <span
             style={{
               backgroundColor: "var(--sbt-subtle-bg)",
-              borderBottom: "1px solid var(--sbt-border)",
               color: "var(--sbt-text-muted)",
+              border: "1px solid var(--sbt-border)",
             }}
-            className="sticky top-0 z-10"
+            className="px-2 py-0.5 rounded-full font-mono text-[10px] tabular-nums"
           >
-            <tr>
-              <th className="py-2 px-3 font-semibold">SKU</th>
-              <th className="py-2 px-3 font-semibold">Item Name</th>
-              <th className="py-2 px-3 font-semibold">Urdu Name</th>
-              <th className="py-2 px-3 font-semibold text-right">Qty</th>
-              <th className="py-2 px-3 font-semibold text-right">Rate</th>
-              <th className="py-2 px-3 font-semibold text-right">Disc %</th>
-              <th className="py-2 px-3 font-semibold text-right">Total</th>
-              <th className="py-2 px-3 font-semibold text-right">Remove</th>
-            </tr>
-          </thead>
-          <tbody>
-            {lines.length === 0 ? (
+            {lines.length} {lines.length === 1 ? "row" : "rows"}
+          </span>
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead
+              style={{
+                backgroundColor: "var(--sbt-subtle-bg)",
+                borderBottom: "1px solid var(--sbt-border)",
+                color: "var(--sbt-text-muted)",
+              }}
+              className="sticky top-0 z-10 text-[10px] uppercase tracking-wider"
+            >
               <tr>
-                <td
-                  colSpan={8}
-                  style={{ color: "var(--sbt-text-muted)" }}
-                  className="py-8 text-center text-xs"
-                >
-                  No items added yet. Select an item above and click Add Item.
-                </td>
+                <th className="py-2 px-3 font-semibold">SKU</th>
+                <th className="py-2 px-3 font-semibold">Item Name</th>
+                <th className="py-2 px-3 font-semibold">Urdu Name</th>
+                <th className="py-2 px-3 font-semibold">Pack / Unit</th>
+                <th className="py-2 px-3 font-semibold text-right">Qty</th>
+                <th className="py-2 px-3 font-semibold text-right">Rate</th>
+                <th className="py-2 px-3 font-semibold text-right">Disc %</th>
+                <th className="py-2 px-3 font-semibold text-right">Total</th>
+                <th className="py-2 px-3 font-semibold text-right">Remove</th>
               </tr>
-            ) : (
-              lines.map((line) => (
-                <tr
-                  key={line.id}
-                  style={{ borderBottom: "1px solid var(--sbt-border)" }}
-                >
-                  <td className="py-1.5 px-3 font-mono text-[11px]">
-                    {line.sku}
-                  </td>
-                  <td className="py-1.5 px-3 font-medium">
-                    {line.name}{" "}
-                    <span
-                      style={{ color: "var(--sbt-text-muted)" }}
-                      className="text-[11px]"
-                    >
-                      ({line.unit})
-                    </span>
-                  </td>
-                  <td dir="rtl" className="font-urdu py-1.5 px-3 text-sm">
-                    {line.urduName || "—"}
-                  </td>
-                  <td className="py-1.5 px-3 text-right">
-                    <input
-                      type="number"
-                      min={1}
-                      value={line.qty}
-                      disabled={locked}
-                      onChange={(e) =>
-                        handleLineChange(line.id, {
-                          qty: Number(e.target.value),
-                        })
-                      }
-                      style={{
-                        backgroundColor: "var(--sbt-input-bg)",
-                        color: "var(--sbt-text-main)",
-                        border: "1px solid var(--sbt-border)",
-                        borderRadius: "var(--sbt-input-radius)",
-                      }}
-                      className="w-16 px-2 py-1 text-right text-xs outline-none disabled:opacity-50"
-                    />
-                  </td>
-                  <td className="py-1.5 px-3 text-right">
-                    <input
-                      type="number"
-                      min={0}
-                      value={line.unitPrice}
-                      disabled={locked}
-                      onChange={(e) =>
-                        handleLineChange(line.id, {
-                          unitPrice: Number(e.target.value),
-                        })
-                      }
-                      style={{
-                        backgroundColor: "var(--sbt-input-bg)",
-                        color: "var(--sbt-text-main)",
-                        border: "1px solid var(--sbt-border)",
-                        borderRadius: "var(--sbt-input-radius)",
-                      }}
-                      className="w-20 px-2 py-1 text-right text-xs outline-none disabled:opacity-50"
-                    />
-                  </td>
-                  <td className="py-1.5 px-3 text-right">
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      value={line.discountPercent}
-                      disabled={locked}
-                      onChange={(e) =>
-                        handleLineChange(line.id, {
-                          discountPercent: Number(e.target.value),
-                        })
-                      }
-                      style={{
-                        backgroundColor: "var(--sbt-input-bg)",
-                        color: "var(--sbt-text-main)",
-                        border: "1px solid var(--sbt-border)",
-                        borderRadius: "var(--sbt-input-radius)",
-                      }}
-                      className="w-16 px-2 py-1 text-right text-xs outline-none disabled:opacity-50"
-                    />
-                  </td>
-                  <td className="py-1.5 px-3 text-right font-semibold">
-                    {line.lineTotal.toLocaleString()}
-                  </td>
-                  <td className="py-1.5 px-3 text-right">
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveLine(line.id)}
-                      disabled={locked}
-                      style={{ color: "var(--sbt-danger)" }}
-                      className="inline-flex items-center justify-center p-1 hover:opacity-80 disabled:opacity-40 cursor-pointer"
-                      aria-label="Remove item"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+            </thead>
+            <tbody>
+              {lines.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={9}
+                    style={{ color: "var(--sbt-text-muted)" }}
+                    className="py-10 text-center text-xs"
+                  >
+                    No items added yet. Select an item above and click Add Item.
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+              ) : (
+                lines.map((line) => {
+                  const catItem = catalog.find((c) => c.id === line.itemId);
+                  const rowOptions = catItem
+                    ? getSellingModeOptions(catItem)
+                    : [
+                        {
+                          mode: (line.sellingMode || "base") as SellingUnitMode,
+                          label: line.unit,
+                          multiplier: line.packMultiplier || 1,
+                        },
+                      ];
+
+                  const requiredBaseQty =
+                    Number(line.qty || 0) * Number(line.packMultiplier ?? 1);
+                  const exceedsStock =
+                    !settings.inventoryRules?.allowNegativeStock &&
+                    requiredBaseQty > line.availableStock + 1e-6;
+
+                  return (
+                    <tr
+                      key={line.id}
+                      style={{ borderBottom: "1px solid var(--sbt-border)" }}
+                      className="transition-colors hover:bg-white/[0.03]"
+                    >
+                      <td
+                        style={{ color: "var(--sbt-primary)" }}
+                        className="py-1.5 px-3 font-mono font-semibold text-[11px]"
+                      >
+                        {line.sku}
+                      </td>
+                      <td className="py-1.5 px-3 font-medium">
+                        <span>{line.name}</span>
+                        {exceedsStock && (
+                          <span className="ml-1.5 rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-400">
+                            Max {line.availableStock}
+                          </span>
+                        )}
+                      </td>
+                      <td dir="rtl" className="font-urdu py-1.5 px-3 text-sm">
+                        {line.urduName || "—"}
+                      </td>
+                      <td className="py-1.5 px-3">
+                        <select
+                          aria-label={`Unit for ${line.name}`}
+                          value={line.sellingMode || "base"}
+                          disabled={locked}
+                          onChange={(e) =>
+                            handleLineModeChange(
+                              line.id,
+                              e.target.value as SellingUnitMode
+                            )
+                          }
+                          style={{
+                            backgroundColor: "var(--sbt-input-bg)",
+                            color: "var(--sbt-text-main)",
+                            border: "1px solid var(--sbt-border)",
+                            borderRadius: "var(--sbt-input-radius)",
+                          }}
+                          className="px-2 py-1 text-[11px] font-medium outline-none disabled:opacity-50"
+                        >
+                          {rowOptions.map((opt) => (
+                            <option key={opt.mode} value={opt.mode}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="py-1.5 px-3 text-right">
+                        <input
+                          type="number"
+                          min={1}
+                          value={line.qty}
+                          disabled={locked}
+                          onChange={(e) =>
+                            handleLineChange(line.id, {
+                              qty: Number(e.target.value),
+                            })
+                          }
+                          style={{
+                            backgroundColor: "var(--sbt-input-bg)",
+                            color: exceedsStock
+                              ? "var(--sbt-danger)"
+                              : "var(--sbt-text-main)",
+                            border: `1px solid ${
+                              exceedsStock
+                                ? "var(--sbt-danger)"
+                                : "var(--sbt-border)"
+                            }`,
+                            borderRadius: "var(--sbt-input-radius)",
+                          }}
+                          className="w-16 px-2 py-1 text-right font-mono text-xs tabular-nums outline-none disabled:opacity-50"
+                        />
+                      </td>
+                      <td className="py-1.5 px-3 text-right">
+                        <input
+                          type="number"
+                          min={0}
+                          value={line.unitPrice}
+                          disabled={locked}
+                          onChange={(e) =>
+                            handleLineChange(line.id, {
+                              unitPrice: Number(e.target.value),
+                            })
+                          }
+                          style={{
+                            backgroundColor: "var(--sbt-input-bg)",
+                            color: "var(--sbt-text-main)",
+                            border: "1px solid var(--sbt-border)",
+                            borderRadius: "var(--sbt-input-radius)",
+                          }}
+                          className="w-20 px-2 py-1 text-right font-mono text-xs tabular-nums outline-none disabled:opacity-50"
+                        />
+                      </td>
+                      <td className="py-1.5 px-3 text-right">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={line.discountPercent}
+                          disabled={locked}
+                          onChange={(e) =>
+                            handleLineChange(line.id, {
+                              discountPercent: Number(e.target.value),
+                            })
+                          }
+                          style={{
+                            backgroundColor: "var(--sbt-input-bg)",
+                            color: "var(--sbt-text-main)",
+                            border: "1px solid var(--sbt-border)",
+                            borderRadius: "var(--sbt-input-radius)",
+                          }}
+                          className="w-16 px-2 py-1 text-right font-mono text-xs tabular-nums outline-none disabled:opacity-50"
+                        />
+                      </td>
+                      <td className="py-1.5 px-3 text-right font-mono font-bold tabular-nums text-emerald-400">
+                        {line.lineTotal.toLocaleString()}
+                      </td>
+                      <td className="py-1.5 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveLine(line.id)}
+                          disabled={locked}
+                          style={{ color: "var(--sbt-danger)" }}
+                          className="inline-flex items-center justify-center rounded p-1 transition hover:bg-rose-500/10 disabled:opacity-40 cursor-pointer"
+                          aria-label="Remove item"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
 
-      {/* Bottom Summary & Save Actions */}
+      {/* Bottom Summary & Save Actions Dock */}
       <div
         style={{
           backgroundColor: "var(--sbt-card-bg)",
@@ -618,33 +861,45 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
             border: "1px solid var(--sbt-border)",
             borderRadius: "var(--sbt-input-radius)",
           }}
-          className="flex-1 min-w-[200px] max-w-sm px-2.5 py-1.5 text-xs outline-none disabled:opacity-50"
+          className="flex-1 min-w-[200px] max-w-sm px-2.5 py-1.5 text-xs outline-none transition focus:border-sky-500/60 disabled:opacity-50"
         />
 
-        <div className="flex flex-wrap items-center gap-4 text-xs">
-          <div>
-            <span style={{ color: "var(--sbt-text-muted)" }}>Subtotal: </span>
-            <span className="font-semibold">
-              {totals.subTotal.toLocaleString()}
-            </span>
-          </div>
-          <div>
-            <span style={{ color: "var(--sbt-text-muted)" }}>Discount: </span>
-            <span className="font-semibold">
-              -{totals.totalDiscount.toLocaleString()}
-            </span>
-          </div>
-          <div>
-            <span style={{ color: "var(--sbt-text-muted)" }}>Tax: </span>
-            <span className="font-semibold">
-              {(
-                totals.salesTaxAmount + totals.withholdingAmount
-              ).toLocaleString()}
-            </span>
-          </div>
-          <div className="text-sm font-bold">
-            <span style={{ color: "var(--sbt-text-muted)" }}>Net Total: </span>
-            <span>{totals.grandTotal.toLocaleString()}</span>
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <div
+            style={{
+              backgroundColor: "var(--sbt-subtle-bg)",
+              border: "1px solid var(--sbt-border)",
+            }}
+            className="flex flex-wrap items-center gap-3 rounded-lg px-3 py-1.5"
+          >
+            <div>
+              <span style={{ color: "var(--sbt-text-muted)" }}>Subtotal: </span>
+              <span className="font-mono font-semibold tabular-nums">
+                {totals.subTotal.toLocaleString()}
+              </span>
+            </div>
+            <div>
+              <span style={{ color: "var(--sbt-text-muted)" }}>Discount: </span>
+              <span className="font-mono font-semibold tabular-nums text-amber-400">
+                {totals.totalDiscount > 0
+                  ? `-${totals.totalDiscount.toLocaleString()}`
+                  : "0"}
+              </span>
+            </div>
+            <div>
+              <span style={{ color: "var(--sbt-text-muted)" }}>Tax: </span>
+              <span className="font-mono font-semibold tabular-nums">
+                {totalTax.toLocaleString()}
+              </span>
+            </div>
+            <div className="text-sm font-bold">
+              <span style={{ color: "var(--sbt-text-muted)" }}>
+                Net Total:{" "}
+              </span>
+              <span className="font-mono tabular-nums text-emerald-400">
+                {currencySymbol} {totals.grandTotal.toLocaleString()}
+              </span>
+            </div>
           </div>
 
           <div className="flex items-center gap-2">
@@ -663,7 +918,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               onClick={() => handleSaveInvoice(false)}
               disabled={locked}
               icon={<FilePlus2 className="h-3.5 w-3.5" />}
-              className="px-3.5 py-1.5 text-xs"
+              className="px-3.5 py-1.5 text-xs font-semibold"
             >
               <span>Save Invoice</span>
             </ActionButton>

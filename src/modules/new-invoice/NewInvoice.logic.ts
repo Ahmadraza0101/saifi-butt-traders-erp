@@ -6,6 +6,7 @@ import {
 } from "@/modules/inventory/Inventory.logic";
 
 export type InvoicePaymentModeKey = PaymentModeKey;
+export type SellingUnitMode = "base" | "pcs" | "dozen" | "pack";
 
 export interface InvoiceLineItem {
   id: string;
@@ -14,11 +15,14 @@ export interface InvoiceLineItem {
   name: string;
   urduName?: string;
   unit: string;
-  qty: number;
-  unitPrice: number;
+  sellingMode?: SellingUnitMode;
+  packLabel?: string;
+  packMultiplier?: number; // how many base stock units 1 selected unit equals
+  qty: number; // quantity in selected sellingMode
+  unitPrice: number; // price per selected sellingMode unit
   discountPercent: number;
   lineTotal: number;
-  availableStock: number;
+  availableStock: number; // in base stock units
 }
 
 export interface InvoiceTotals {
@@ -42,6 +46,70 @@ export interface SavedInvoiceRecord {
   items: InvoiceLineItem[];
   totals: InvoiceTotals;
   notes: string;
+}
+
+export function getItemPackCapacity(item: InventoryItemRecord): number {
+  const raw = item as unknown as {
+    packSize?: number;
+    unitsPerPack?: number;
+    pcsPerPack?: number;
+    itemsPerJar?: number;
+    itemsPerCarton?: number;
+    unit?: string;
+  };
+  const explicit = Number(
+    raw.packSize ??
+      raw.unitsPerPack ??
+      raw.pcsPerPack ??
+      raw.itemsPerJar ??
+      raw.itemsPerCarton ??
+      0
+  );
+  if (explicit > 1) return explicit;
+
+  const unitLower = (raw.unit || item.unit || "").trim().toLowerCase();
+  if (unitLower.includes("dozen")) return 12;
+  return 1;
+}
+
+export function getSellingModeOptions(
+  item: InventoryItemRecord
+): { mode: SellingUnitMode; label: string; multiplier: number }[] {
+  const baseUnit = (item.unit || "pcs").trim() || "pcs";
+  const baseLower = baseUnit.toLowerCase();
+  const packCapacity = getItemPackCapacity(item);
+
+  const options: { mode: SellingUnitMode; label: string; multiplier: number }[] = [
+    {
+      mode: "base",
+      label: baseUnit,
+      multiplier: 1,
+    },
+  ];
+
+  // If base unit is Jar/Carton/Box with > 1 capacity, allow loose pcs and dozen
+  if (packCapacity > 1 && !baseLower.includes("pcs") && !baseLower.includes("piece")) {
+    options.push({
+      mode: "pcs",
+      label: "Loose (pcs)",
+      multiplier: 1 / packCapacity,
+    });
+    if (packCapacity >= 12) {
+      options.push({
+        mode: "dozen",
+        label: "Dozen (12 pcs)",
+        multiplier: 12 / packCapacity,
+      });
+    }
+  } else if (baseLower.includes("dozen")) {
+    options.push({
+      mode: "pcs",
+      label: "Loose (pcs)",
+      multiplier: 1 / 12,
+    });
+  }
+
+  return options;
 }
 
 export function formatInvoiceNumber(
@@ -77,11 +145,17 @@ export function buildInvoiceLineFromCatalog(
   item: InventoryItemRecord,
   warehouseId: string,
   settings: ErpSettingsState,
-  qty = 1
+  qty = 1,
+  sellingMode: SellingUnitMode = "base"
 ): InvoiceLineItem {
   const safeQty = Math.max(1, Number(qty || 1));
   const availableStock = getItemTotalStock(item, warehouseId);
-  const unitPrice = Number(item.salePrice || 0);
+  const modes = getSellingModeOptions(item);
+  const chosenMode =
+    modes.find((m) => m.mode === sellingMode) ?? modes[0];
+
+  const baseSalePrice = Number(item.salePrice || 0);
+  const unitPrice = Number((baseSalePrice * chosenMode.multiplier).toFixed(2));
   const defaultDiscount = Number(
     settings.priceTiers?.[0]?.defaultDiscountPercent || 0
   );
@@ -94,7 +168,10 @@ export function buildInvoiceLineFromCatalog(
     sku: item.sku,
     name: item.name,
     urduName: item.urduName,
-    unit: item.unit || "pcs",
+    unit: chosenMode.label,
+    sellingMode: chosenMode.mode,
+    packLabel: chosenMode.label,
+    packMultiplier: chosenMode.multiplier,
     qty: safeQty,
     unitPrice,
     discountPercent: defaultDiscount,
@@ -105,7 +182,12 @@ export function buildInvoiceLineFromCatalog(
 
 export function recalculateInvoiceLine(
   line: InvoiceLineItem,
-  patch: Partial<Pick<InvoiceLineItem, "qty" | "unitPrice" | "discountPercent">>
+  patch: Partial<
+    Pick<
+      InvoiceLineItem,
+      "qty" | "unitPrice" | "discountPercent" | "sellingMode" | "unit" | "packLabel" | "packMultiplier"
+    >
+  >
 ): InvoiceLineItem {
   const qty =
     patch.qty !== undefined ? Math.max(0, Number(patch.qty || 0)) : line.qty;
@@ -123,6 +205,7 @@ export function recalculateInvoiceLine(
 
   return {
     ...line,
+    ...patch,
     qty,
     unitPrice,
     discountPercent,
@@ -224,10 +307,15 @@ export function validateAndBuildInvoice(params: {
       const currentWhStock = catItem
         ? getItemTotalStock(catItem, warehouseId)
         : Number(line.availableStock || 0);
-      if (Number(line.qty) > currentWhStock) {
+      const requiredBaseStock =
+        Number(line.qty || 0) * Number(line.packMultiplier ?? 1);
+
+      if (requiredBaseStock > currentWhStock + 1e-6) {
         return {
           ok: false,
-          error: `Insufficient stock for "${line.name}" (${currentWhStock} ${line.unit} available).`,
+          error: `Insufficient stock for "${line.name}" (${currentWhStock} ${
+            catItem?.unit || "pcs"
+          } available).`,
         };
       }
     }
@@ -237,8 +325,9 @@ export function validateAndBuildInvoice(params: {
     const matchingLines = lines.filter((l) => l.itemId === catItem.id);
     if (matchingLines.length === 0) return catItem;
 
-    const totalDeductQty = matchingLines.reduce(
-      (acc: number, l) => acc + Number(l.qty || 0),
+    const totalDeductBaseQty = matchingLines.reduce(
+      (acc: number, l) =>
+        acc + Number(l.qty || 0) * Number(l.packMultiplier ?? 1),
       0
     );
 
@@ -248,7 +337,7 @@ export function validateAndBuildInvoice(params: {
         : {};
 
     const currentWhQty = Number(prevMap[warehouseId] ?? 0);
-    const nextWhQty = currentWhQty - totalDeductQty;
+    const nextWhQty = Number((currentWhQty - totalDeductBaseQty).toFixed(4));
 
     return {
       ...catItem,
