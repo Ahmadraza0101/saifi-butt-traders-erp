@@ -1,20 +1,22 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Lock, LogIn } from "lucide-react";
+import { Lock } from "lucide-react";
 import { TopNavbar } from "@/components/layout/TopNavbar.ui";
 import { NAV_TABS } from "@/components/layout/TopNavbar.logic";
-import {
-  ActionButton,
-  ModalDialog,
-  SurfaceCard,
-  TextInput,
-} from "@/components/ui";
+import { ActionButton, ModalDialog, SurfaceCard } from "@/components/ui";
 import {
   getThemeCssVariables,
   THEME_CONFIG,
   ThemeMode,
 } from "@/config/theme.config";
+import { AuthUi } from "@/modules/auth/Auth.ui";
+import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
+import {
+  getItemsFromSettings,
+  InventoryItemRecord,
+} from "@/modules/inventory/Inventory.logic";
+import { InventoryUi } from "@/modules/inventory/Inventory.ui";
 import {
   canUserAccessTab,
   DEFAULT_ERP_SETTINGS,
@@ -27,6 +29,7 @@ import { ErpSettingsState, TabId, Warehouse } from "@/types/erp.types";
 
 const THEME_MODE_STORAGE_KEY = "sbt_erp_theme_mode_v1";
 const WAREHOUSE_STORAGE_KEY = "sbt_erp_warehouse_v1";
+const INVENTORY_ITEMS_STORAGE_KEY = "sbt_erp_inventory_items_v1";
 const MAIN_WAREHOUSE_ID = "wh-w01";
 
 function sanitizeWarehouses(warehouses: Warehouse[] | undefined): Warehouse[] {
@@ -58,6 +61,21 @@ function sanitizeWarehouses(warehouses: Warehouse[] | undefined): Warehouse[] {
   ];
 }
 
+function loadPersistedInventory(
+  fallbackSettings: ErpSettingsState
+): InventoryItemRecord[] {
+  const baseItems = getItemsFromSettings(fallbackSettings);
+  if (typeof window === "undefined") return baseItems;
+  try {
+    const raw = window.localStorage.getItem(INVENTORY_ITEMS_STORAGE_KEY);
+    if (!raw) return baseItems;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : baseItems;
+  } catch {
+    return baseItems;
+  }
+}
+
 export default function HomePage() {
   const [hydrated, setHydrated] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<TabId>("dashboard");
@@ -69,11 +87,9 @@ export default function HomePage() {
   const [settings, setSettings] = useState<ErpSettingsState>(
     DEFAULT_ERP_SETTINGS
   );
-  const [loginEmail, setLoginEmail] = useState<string>(
-    DEFAULT_ERP_SETTINGS.security.savedLoginEmail
+  const [inventoryItems, setInventoryItems] = useState<InventoryItemRecord[]>(
+    []
   );
-  const [loginPassword, setLoginPassword] = useState<string>("");
-  const [loginError, setLoginError] = useState<string>("");
 
   useEffect(() => {
     document.documentElement.style.overflow = "hidden";
@@ -103,15 +119,13 @@ export default function HomePage() {
       : NAV_TABS.find((t) => canUserAccessTab(normalizedLoaded, t.id))?.id ??
         "dashboard";
 
+    const loadedInventory = loadPersistedInventory(normalizedLoaded);
+
     setSettings(normalizedLoaded);
+    setInventoryItems(loadedInventory);
     setSelectedWarehouseId(validWh);
     setThemeMode(resolvedMode);
     setActiveTab(initialTab);
-    setLoginEmail(
-      normalizedLoaded.security?.savedLoginEmail ||
-        normalizedLoaded.security?.activeEmail ||
-        ""
-    );
     setHydrated(true);
 
     return () => {
@@ -119,6 +133,20 @@ export default function HomePage() {
       document.body.style.overflow = "";
     };
   }, []);
+
+  const handleInventoryChange = (nextItems: InventoryItemRecord[]) => {
+    setInventoryItems(nextItems);
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(
+          INVENTORY_ITEMS_STORAGE_KEY,
+          JSON.stringify(nextItems)
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  };
 
   const handleSelectWarehouse = (warehouseId: string) => {
     const cleanWarehouses = sanitizeWarehouses(settings.warehouses);
@@ -181,78 +209,31 @@ export default function HomePage() {
 
     setSettings(next);
     persistSettings(next);
-    setLoginEmail(rememberEmail);
-    setLoginPassword("");
-    setLoginError("");
   };
 
-  const handleLoginSubmit = () => {
-    const trimmedEmail = (loginEmail ?? "").trim().toLowerCase();
-    const enteredPassword = loginPassword ?? "";
-
-    if (!trimmedEmail) {
-      setLoginError("Email required.");
-      return;
-    }
-    if (!enteredPassword.trim()) {
-      setLoginError("Password required.");
-      return;
-    }
-
-    const usersList = Array.isArray(settings.users) ? settings.users : [];
-    const matchedUser = usersList.find(
-      (u) =>
-        (u.email ?? "").trim().toLowerCase() === trimmedEmail &&
-        u.isActive !== false
-    );
-
-    const configuredPassword = (matchedUser?.password ?? "").trim();
-    if (configuredPassword && configuredPassword !== enteredPassword) {
-      setLoginError("Invalid password.");
-      return;
-    }
-
-    const adminEmail = (settings.paidService?.softwareAdminEmail ?? "")
-      .trim()
-      .toLowerCase();
-    const isAdminLogin =
-      matchedUser?.roleId === "role-admin" ||
-      (Boolean(adminEmail) && trimmedEmail === adminEmail) ||
-      usersList.length === 0;
-
-    const next: ErpSettingsState = {
-      ...settings,
-      security: {
-        ...settings.security,
-        activeUserId:
-          matchedUser?.id ?? settings.security?.activeUserId ?? "usr-admin-1",
-        activeEmail: trimmedEmail,
-        savedLoginEmail: trimmedEmail,
-        isLoggedIn: true,
-      },
-      paidService: {
-        ...settings.paidService,
-        isSoftwareAdmin: Boolean(isAdminLogin),
-      },
+  const handleAuthSuccess = (nextSettings: ErpSettingsState) => {
+    const cleanWarehouses = sanitizeWarehouses(nextSettings.warehouses);
+    const updated: ErpSettingsState = {
+      ...nextSettings,
+      warehouses: cleanWarehouses,
     };
+    setSettings(updated);
+    persistSettings(updated);
 
-    setSettings(next);
-    persistSettings(next);
-    setLoginPassword("");
-    setLoginError("");
-
-    if (canUserAccessTab(next, "dashboard")) {
+    if (canUserAccessTab(updated, "dashboard")) {
       setActiveTab("dashboard");
-    } else if (!canUserAccessTab(next, activeTab)) {
-      const firstAllowed = NAV_TABS.find((t) => canUserAccessTab(next, t.id));
+    } else if (!canUserAccessTab(updated, activeTab)) {
+      const firstAllowed = NAV_TABS.find((t) => canUserAccessTab(updated, t.id));
       if (firstAllowed) setActiveTab(firstAllowed.id);
     }
   };
 
   const activeWarehouses = sanitizeWarehouses(settings.warehouses);
   const isLoggedIn = Boolean(settings.security?.isLoggedIn);
-  const isExpiredLocked =
-    isLoggedIn && isCurrentSessionBlockedByExpiry(settings);
+  const isModuleLockedByPayment =
+    isLoggedIn &&
+    activeTab !== "settings" &&
+    (isCurrentSessionBlockedByExpiry(settings) || isPaidServiceLocked(settings));
 
   const allowedTabs = NAV_TABS.filter((t) =>
     canUserAccessTab(settings, t.id)
@@ -277,6 +258,28 @@ export default function HomePage() {
         }}
         className="h-screen w-screen overflow-hidden"
       />
+    );
+  }
+
+  if (!isLoggedIn) {
+    return (
+      <div
+        style={{
+          ...themeVars,
+          backgroundColor: "var(--sbt-page-bg)",
+          color: "var(--sbt-text-main)",
+          fontFamily: "var(--sbt-font-family)",
+          fontSize: "var(--sbt-font-size)",
+        }}
+        className="h-screen w-screen overflow-hidden"
+      >
+        <AuthUi
+          settings={settings}
+          themeMode={themeMode}
+          onToggleThemeMode={handleToggleThemeMode}
+          onAuthSuccess={handleAuthSuccess}
+        />
+      </div>
     );
   }
 
@@ -318,6 +321,15 @@ export default function HomePage() {
               onLogout={handleLogout}
             />
           </div>
+        ) : activeTab === "inventory" ? (
+          <div className="h-full overflow-hidden">
+            <InventoryUi
+              settings={settings}
+              items={inventoryItems}
+              selectedWarehouseId={selectedWarehouseId}
+              onItemsChange={handleInventoryChange}
+            />
+          </div>
         ) : (
           <SurfaceCard className="h-full overflow-hidden">
             <span
@@ -330,61 +342,23 @@ export default function HomePage() {
         )}
       </main>
 
-      {/* Login Modal */}
+      {/* Paid Service / 30-Day Subscription Lock Across All Modules */}
       <ModalDialog
-        open={!isLoggedIn}
-        onClose={() => {}}
-        maxWidthClass="max-w-sm"
-        footer={
-          <ActionButton
-            variant="primary"
-            icon={<LogIn className="h-3.5 w-3.5" />}
-            onClick={handleLoginSubmit}
-          >
-            Login
-          </ActionButton>
-        }
-      >
-        <div
-          className="space-y-3 pt-1"
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              handleLoginSubmit();
-            }
-          }}
-        >
-          <TextInput
-            label="Email"
-            type="email"
-            autoComplete="email"
-            value={loginEmail}
-            onChange={(e) => setLoginEmail(e.target.value)}
-          />
-          <TextInput
-            label="Password"
-            type="password"
-            autoComplete="current-password"
-            value={loginPassword}
-            onChange={(e) => setLoginPassword(e.target.value)}
-          />
-          {loginError && (
-            <div style={{ color: "var(--sbt-danger)" }} className="text-xs">
-              {loginError}
-            </div>
-          )}
-        </div>
-      </ModalDialog>
-
-      {/* 30-Day Subscription Expired Auto-Lock Modal */}
-      <ModalDialog
-        open={isExpiredLocked}
+        open={isModuleLockedByPayment}
         onClose={() => {}}
         maxWidthClass="max-w-md"
         footer={
-          <ActionButton variant="secondary" onClick={handleLogout}>
-            Logout
-          </ActionButton>
+          <div className="flex items-center gap-2">
+            <ActionButton
+              variant="secondary"
+              onClick={() => setActiveTab("settings")}
+            >
+              Paid Service Settings
+            </ActionButton>
+            <ActionButton variant="secondary" onClick={handleLogout}>
+              Logout
+            </ActionButton>
+          </div>
         }
       >
         <div className="space-y-2 pt-1 text-xs">
@@ -393,7 +367,10 @@ export default function HomePage() {
               style={{ color: "var(--sbt-danger)" }}
               className="h-4 w-4 shrink-0"
             />
-            <span>{settings.paidService?.expiredBlockMessage}</span>
+            <span>
+              {settings.paidService?.expiredBlockMessage ||
+                "Paid software license required. Modules remain locked until payment is settled."}
+            </span>
           </div>
         </div>
       </ModalDialog>

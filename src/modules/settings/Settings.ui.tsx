@@ -6,14 +6,12 @@ import {
   CheckCircle2,
   CreditCard,
   Database,
-  KeyRound,
   LogOut,
   MapPin,
   PackageCheck,
   Percent,
   Plus,
   Receipt,
-  RefreshCw,
   Save,
   ShieldCheck,
   Trash2,
@@ -24,11 +22,9 @@ import { NAV_TABS } from "@/components/layout/TopNavbar.logic";
 import {
   ActionButton,
   CheckboxField,
-  FilterTabs,
   ModalDialog,
   SearchBar,
   SelectInput,
-  StatusBadge,
   SurfaceCard,
   TextAreaInput,
   TextInput,
@@ -36,8 +32,6 @@ import {
 } from "@/components/ui";
 import {
   ErpSettingsState,
-  PaidClientLicense,
-  PaidClientStatus,
   PermissionAction,
   PriceTierKey,
   SalesAgent,
@@ -46,28 +40,21 @@ import {
   Warehouse,
 } from "@/types/erp.types";
 import {
-  addDaysToIso,
   createEmptyRole,
   createEmptySalesAgent,
   createEmptySystemUser,
   createEmptyWarehouse,
-  createPaidClient,
   DEFAULT_ERP_SETTINGS,
-  deletePaidClientById,
   deleteRoleById,
   deleteSalesAgentById,
   deleteSystemUserById,
   deleteWarehouseById,
   exportSettingsJson,
-  getRemainingDays,
-  isLicenseExpired,
   parseImportedSettingsJson,
-  renewPaidClientForDays,
   SettingsSectionId,
   toggleRoleAction,
   toggleRoleTabAllowed,
   updatePriceTier,
-  upsertPaidClient,
   upsertRole,
   upsertSalesAgent,
   upsertSystemUser,
@@ -82,25 +69,23 @@ interface SettingsUiProps {
   onLogout: () => void;
 }
 
-type PaidSubTabId = "clients" | "plan-rules" | "admin-mode";
+type VisibleSectionId = Exclude<SettingsSectionId, "paid-service">;
 
 const SECTION_ITEMS: {
-  id: SettingsSectionId;
+  id: VisibleSectionId;
   label: string;
   icon: React.ReactNode;
-  adminOnly?: boolean;
 }[] = [
-  { id: "company", label: "Company Profile", icon: <Building2 className="h-4 w-4" /> },
-  { id: "warehouses", label: "Warehouses", icon: <MapPin className="h-4 w-4" /> },
-  { id: "roles-permissions", label: "Roles & Permissions", icon: <ShieldCheck className="h-4 w-4" /> },
-  { id: "users", label: "User Accounts", icon: <UserCog className="h-4 w-4" /> },
-  { id: "pricing", label: "Price Tiers", icon: <Percent className="h-4 w-4" /> },
-  { id: "sales-team", label: "Salesmen & Agencies", icon: <Users className="h-4 w-4" /> },
-  { id: "billing", label: "Tax & Invoice No.", icon: <Receipt className="h-4 w-4" /> },
-  { id: "inventory-rules", label: "Inventory Rules", icon: <PackageCheck className="h-4 w-4" /> },
-  { id: "payments", label: "Payment Modes", icon: <CreditCard className="h-4 w-4" /> },
-  { id: "security-backup", label: "Session & Backup", icon: <Database className="h-4 w-4" /> },
-  { id: "paid-service", label: "Paid Service", icon: <KeyRound className="h-4 w-4" />, adminOnly: true },
+  { id: "company", label: "Company Profile", icon: <Building2 className="h-3.5 w-3.5" /> },
+  { id: "warehouses", label: "Warehouses", icon: <MapPin className="h-3.5 w-3.5" /> },
+  { id: "roles-permissions", label: "Roles & Permissions", icon: <ShieldCheck className="h-3.5 w-3.5" /> },
+  { id: "users", label: "User Accounts", icon: <UserCog className="h-3.5 w-3.5" /> },
+  { id: "pricing", label: "Price Tiers", icon: <Percent className="h-3.5 w-3.5" /> },
+  { id: "sales-team", label: "Salesmen & Agencies", icon: <Users className="h-3.5 w-3.5" /> },
+  { id: "billing", label: "Tax & Invoice No.", icon: <Receipt className="h-3.5 w-3.5" /> },
+  { id: "inventory-rules", label: "Inventory Rules", icon: <PackageCheck className="h-3.5 w-3.5" /> },
+  { id: "payments", label: "Payment Modes", icon: <CreditCard className="h-3.5 w-3.5" /> },
+  { id: "security-backup", label: "Session & Backup", icon: <Database className="h-3.5 w-3.5" /> },
 ];
 
 const ACTION_KEYS: PermissionAction[] = ["view", "create", "edit", "delete"];
@@ -111,16 +96,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
   onSaveSettings,
   onLogout,
 }) => {
-  const isAdminView = Boolean(settings.paidService?.isSoftwareAdmin);
-
-  const visibleSections = SECTION_ITEMS.filter(
-    (s) => !s.adminOnly || isAdminView
-  );
-
-  const [activeSection, setActiveSection] =
-    useState<SettingsSectionId>("company");
-  const [paidSubTab, setPaidSubTab] = useState<PaidSubTabId>("clients");
-  const [clientSearch, setClientSearch] = useState<string>("");
+  const [activeSection, setActiveSection] = useState<VisibleSectionId>("company");
   const [warehouseSearch, setWarehouseSearch] = useState<string>("");
   const [agentSearch, setAgentSearch] = useState<string>("");
   const [userSearch, setUserSearch] = useState<string>("");
@@ -130,10 +106,6 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
   const [backupText, setBackupText] = useState<string>("");
   const [errors, setErrors] = useState<string[]>([]);
   const [savedOpen, setSavedOpen] = useState<boolean>(false);
-
-  const currentSection = visibleSections.some((s) => s.id === activeSection)
-    ? activeSection
-    : "company";
 
   const activeRole =
     settings.roles.find((r) => r.id === selectedRoleId) ?? settings.roles[0];
@@ -147,59 +119,6 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
     setErrors([]);
     onSaveSettings(settings);
     setSavedOpen(true);
-  };
-
-  const handleAddClient = () => {
-    const fresh = createPaidClient(settings.paidService.defaultTrialDays || 30);
-    onChangeSettings({
-      ...settings,
-      paidService: {
-        ...settings.paidService,
-        clients: upsertPaidClient(settings.paidService.clients, fresh),
-      },
-    });
-  };
-
-  const handleUpdateClient = (updated: PaidClientLicense) => {
-    const nextClient: PaidClientLicense = {
-      ...updated,
-      expiryDateIso: addDaysToIso(
-        updated.startDateIso,
-        updated.planDays || settings.paidService.defaultTrialDays || 30
-      ),
-    };
-    onChangeSettings({
-      ...settings,
-      paidService: {
-        ...settings.paidService,
-        clients: upsertPaidClient(settings.paidService.clients, nextClient),
-      },
-    });
-  };
-
-  const handleRenewClient = (client: PaidClientLicense) => {
-    const renewed = renewPaidClientForDays(
-      client,
-      client.planDays || settings.paidService.defaultTrialDays || 30,
-      `Renewed (+${client.planDays || 30}d)`
-    );
-    onChangeSettings({
-      ...settings,
-      paidService: {
-        ...settings.paidService,
-        clients: upsertPaidClient(settings.paidService.clients, renewed),
-      },
-    });
-  };
-
-  const handleRemoveClient = (id: string) => {
-    onChangeSettings({
-      ...settings,
-      paidService: {
-        ...settings.paidService,
-        clients: deletePaidClientById(settings.paidService.clients, id),
-      },
-    });
   };
 
   const handleAddWarehouse = () => {
@@ -332,16 +251,6 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
     setSavedOpen(true);
   };
 
-  const filteredClients = settings.paidService.clients.filter((c) => {
-    const q = clientSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      c.clientName.toLowerCase().includes(q) ||
-      c.clientEmail.toLowerCase().includes(q) ||
-      c.businessName.toLowerCase().includes(q)
-    );
-  });
-
   const filteredWarehouses = settings.warehouses.filter((w) => {
     const q = warehouseSearch.trim().toLowerCase();
     if (!q) return true;
@@ -390,7 +299,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
   }));
 
   return (
-    <div className="space-y-4">
+    <div className="h-full min-h-0">
       <ModalDialog
         open={errors.length > 0}
         onClose={() => setErrors([])}
@@ -429,52 +338,54 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
         </div>
       </ModalDialog>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <aside className="lg:col-span-3 space-y-1.5">
-          {visibleSections.map((item) => {
-            const isSelected = currentSection === item.id;
-            return (
-              <ActionButton
-                key={item.id}
-                variant={isSelected ? "primary" : "secondary"}
-                icon={item.icon}
-                fullWidth
-                onClick={() => setActiveSection(item.id)}
-                className="justify-start px-3.5 py-2"
-              >
-                {item.label}
-              </ActionButton>
-            );
-          })}
+      <div className="grid h-full min-h-0 grid-cols-1 gap-3 lg:grid-cols-12">
+        <aside className="flex min-h-0 flex-col justify-between gap-2 lg:col-span-3">
+          <div className="min-h-0 space-y-1 overflow-y-auto pr-0.5">
+            {SECTION_ITEMS.map((item) => {
+              const isSelected = activeSection === item.id;
+              return (
+                <ActionButton
+                  key={item.id}
+                  variant={isSelected ? "primary" : "secondary"}
+                  icon={item.icon}
+                  fullWidth
+                  onClick={() => setActiveSection(item.id)}
+                  className="justify-start px-3 py-1.5 text-xs"
+                >
+                  {item.label}
+                </ActionButton>
+              );
+            })}
+          </div>
 
-          <div className="pt-2 space-y-1.5">
+          <div className="shrink-0 space-y-1.5 pt-1">
             <ActionButton
               variant="success"
-              icon={<Save className="h-4 w-4" />}
+              icon={<Save className="h-3.5 w-3.5" />}
               fullWidth
               onClick={handleSave}
-              className="py-2.5"
+              className="py-2 text-xs"
             >
               Save Settings
             </ActionButton>
 
             <ActionButton
               variant="secondary"
-              icon={<LogOut className="h-4 w-4" />}
+              icon={<LogOut className="h-3.5 w-3.5" />}
               fullWidth
               onClick={onLogout}
-              className="py-2"
+              className="py-1.5 text-xs"
             >
               Logout
             </ActionButton>
           </div>
         </aside>
 
-        <SurfaceCard className="lg:col-span-9">
+        <SurfaceCard className="h-full min-h-0 overflow-y-auto lg:col-span-9">
           {/* 1. COMPANY PROFILE */}
-          {currentSection === "company" && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {activeSection === "company" && (
+            <div className="space-y-3.5">
+              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
                 <TextInput
                   label="Business Name"
                   value={settings.company.name}
@@ -570,7 +481,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           )}
 
           {/* 2. WAREHOUSES */}
-          {currentSection === "warehouses" && (
+          {activeSection === "warehouses" && (
             <div className="space-y-4">
               <ToolbarRow
                 left={
@@ -687,7 +598,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           )}
 
           {/* 3. ROLES & PERMISSIONS */}
-          {currentSection === "roles-permissions" && (
+          {activeSection === "roles-permissions" && (
             <div className="space-y-4">
               <ToolbarRow
                 left={
@@ -802,7 +713,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           )}
 
           {/* 4. USER ACCOUNTS */}
-          {currentSection === "users" && (
+          {activeSection === "users" && (
             <div className="space-y-4">
               <ToolbarRow
                 left={
@@ -916,7 +827,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           )}
 
           {/* 5. PRICE TIERS */}
-          {currentSection === "pricing" && (
+          {activeSection === "pricing" && (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
               {settings.priceTiers.map((tier) => (
                 <SurfaceCard key={tier.key} subtle className="space-y-3">
@@ -975,7 +886,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           )}
 
           {/* 6. SALESMEN & AGENCIES */}
-          {currentSection === "sales-team" && (
+          {activeSection === "sales-team" && (
             <div className="space-y-4">
               <ToolbarRow
                 left={
@@ -1083,7 +994,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           )}
 
           {/* 7. TAX & INVOICE NUMBERING */}
-          {currentSection === "billing" && (
+          {activeSection === "billing" && (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <TextInput
                 label="Default Sales Tax (%)"
@@ -1153,7 +1064,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           )}
 
           {/* 8. INVENTORY RULES */}
-          {currentSection === "inventory-rules" && (
+          {activeSection === "inventory-rules" && (
             <div className="space-y-4">
               <TextInput
                 label="Low Stock Alert Threshold (Units)"
@@ -1200,7 +1111,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           )}
 
           {/* 9. PAYMENT MODES */}
-          {currentSection === "payments" && (
+          {activeSection === "payments" && (
             <div className="space-y-3">
               <CheckboxField
                 label="Cash"
@@ -1271,7 +1182,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           )}
 
           {/* 10. SESSION & BACKUP */}
-          {currentSection === "security-backup" && (
+          {activeSection === "security-backup" && (
             <div className="space-y-5">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 items-end">
                 <SelectInput
@@ -1372,261 +1283,6 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                   onChange={(e) => setBackupText(e.target.value)}
                 />
               </SurfaceCard>
-            </div>
-          )}
-
-          {/* 11. PAID SERVICE MODULE (SOFTWARE ADMIN ONLY) */}
-          {currentSection === "paid-service" && isAdminView && (
-            <div className="space-y-4">
-              <FilterTabs<PaidSubTabId>
-                activeId={paidSubTab}
-                onChange={setPaidSubTab}
-                options={[
-                  {
-                    id: "clients",
-                    label: "Clients & 30-Day Expiry",
-                    count: settings.paidService.clients.length,
-                  },
-                  { id: "plan-rules", label: "30-Day Lock Rules" },
-                  { id: "admin-mode", label: "Software Admin View" },
-                ]}
-              />
-
-              {paidSubTab === "clients" && (
-                <div className="space-y-4">
-                  <ToolbarRow
-                    left={
-                      <SearchBar
-                        value={clientSearch}
-                        onChange={setClientSearch}
-                        placeholder="Search client name, email, or business..."
-                        className="w-full sm:w-72"
-                      />
-                    }
-                    right={
-                      <ActionButton
-                        variant="primary"
-                        icon={<Plus className="h-3.5 w-3.5" />}
-                        onClick={handleAddClient}
-                      >
-                        Add Paid Client
-                      </ActionButton>
-                    }
-                  />
-
-                  <div className="space-y-3">
-                    {filteredClients.map((cli) => {
-                      const expired = isLicenseExpired(cli);
-                      const daysLeft = getRemainingDays(cli.expiryDateIso);
-                      return (
-                        <SurfaceCard key={cli.id} subtle className="space-y-3">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <StatusBadge
-                              label={
-                                expired
-                                  ? "Expired / Locked"
-                                  : `${Math.max(0, daysLeft)}d left`
-                              }
-                              tone={expired ? "danger" : "success"}
-                            />
-                            <div className="flex items-center gap-2">
-                              <ActionButton
-                                variant="success"
-                                icon={<RefreshCw className="h-3.5 w-3.5" />}
-                                onClick={() => handleRenewClient(cli)}
-                                className="px-2.5 py-1"
-                              >
-                                Renew +{cli.planDays || 30}d
-                              </ActionButton>
-                              <ActionButton
-                                variant="danger"
-                                icon={<Trash2 className="h-3.5 w-3.5" />}
-                                onClick={() => handleRemoveClient(cli.id)}
-                                className="px-2.5 py-1"
-                              >
-                                Remove
-                              </ActionButton>
-                            </div>
-                          </div>
-
-                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-                            <TextInput
-                              label="Client Name"
-                              compactLabel
-                              value={cli.clientName}
-                              onChange={(e) =>
-                                handleUpdateClient({
-                                  ...cli,
-                                  clientName: e.target.value,
-                                })
-                              }
-                            />
-                            <TextInput
-                              label="Client Login Email"
-                              compactLabel
-                              type="email"
-                              value={cli.clientEmail}
-                              onChange={(e) =>
-                                handleUpdateClient({
-                                  ...cli,
-                                  clientEmail: e.target.value,
-                                })
-                              }
-                            />
-                            <TextInput
-                              label="Business Name"
-                              compactLabel
-                              value={cli.businessName}
-                              onChange={(e) =>
-                                handleUpdateClient({
-                                  ...cli,
-                                  businessName: e.target.value,
-                                })
-                              }
-                            />
-                            <TextInput
-                              label="Cycle Days"
-                              compactLabel
-                              type="number"
-                              min={1}
-                              value={cli.planDays}
-                              onChange={(e) =>
-                                handleUpdateClient({
-                                  ...cli,
-                                  planDays: Number(e.target.value),
-                                })
-                              }
-                            />
-                          </div>
-
-                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                            <SelectInput
-                              label="License Status"
-                              compactLabel
-                              value={cli.status}
-                              onChange={(e) =>
-                                handleUpdateClient({
-                                  ...cli,
-                                  status: e.target.value as PaidClientStatus,
-                                })
-                              }
-                              options={[
-                                { value: "active", label: "Active" },
-                                { value: "expired", label: "Expired" },
-                                { value: "suspended", label: "Suspended" },
-                              ]}
-                            />
-                            <TextInput
-                              label="Monthly Fee (PKR)"
-                              compactLabel
-                              type="number"
-                              min={0}
-                              value={cli.monthlyFeePkr}
-                              onChange={(e) =>
-                                handleUpdateClient({
-                                  ...cli,
-                                  monthlyFeePkr: Number(e.target.value),
-                                })
-                              }
-                            />
-                            <TextInput
-                              label="Payment Note"
-                              compactLabel
-                              value={cli.lastPaymentNote}
-                              onChange={(e) =>
-                                handleUpdateClient({
-                                  ...cli,
-                                  lastPaymentNote: e.target.value,
-                                })
-                              }
-                            />
-                          </div>
-                        </SurfaceCard>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {paidSubTab === "plan-rules" && (
-                <div className="space-y-4">
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <TextInput
-                      label="Default Billing Cycle (Days)"
-                      type="number"
-                      min={1}
-                      value={settings.paidService.defaultTrialDays}
-                      onChange={(e) =>
-                        onChangeSettings({
-                          ...settings,
-                          paidService: {
-                            ...settings.paidService,
-                            defaultTrialDays: Number(e.target.value),
-                          },
-                        })
-                      }
-                    />
-                    <TextInput
-                      label="Expiry Lock Notice"
-                      value={settings.paidService.expiredBlockMessage}
-                      onChange={(e) =>
-                        onChangeSettings({
-                          ...settings,
-                          paidService: {
-                            ...settings.paidService,
-                            expiredBlockMessage: e.target.value,
-                          },
-                        })
-                      }
-                    />
-                  </div>
-                  <CheckboxField
-                    label="Automatically stop software access after 30 days until renewed"
-                    checked={settings.paidService.autoLockOnExpiry}
-                    onChange={(e) =>
-                      onChangeSettings({
-                        ...settings,
-                        paidService: {
-                          ...settings.paidService,
-                          autoLockOnExpiry: e.target.checked,
-                        },
-                      })
-                    }
-                  />
-                </div>
-              )}
-
-              {paidSubTab === "admin-mode" && (
-                <div className="space-y-4">
-                  <TextInput
-                    label="Software Admin Email"
-                    type="email"
-                    value={settings.paidService.softwareAdminEmail}
-                    onChange={(e) =>
-                      onChangeSettings({
-                        ...settings,
-                        paidService: {
-                          ...settings.paidService,
-                          softwareAdminEmail: e.target.value,
-                        },
-                      })
-                    }
-                  />
-                  <CheckboxField
-                    label="Software Admin Mode (Show Paid Service)"
-                    checked={settings.paidService.isSoftwareAdmin}
-                    onChange={(e) =>
-                      onChangeSettings({
-                        ...settings,
-                        paidService: {
-                          ...settings.paidService,
-                          isSoftwareAdmin: e.target.checked,
-                        },
-                      })
-                    }
-                  />
-                </div>
-              )}
             </div>
           )}
         </SurfaceCard>

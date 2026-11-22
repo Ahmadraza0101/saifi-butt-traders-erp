@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import React from "react";
 import { getThemeCssVariables, THEME_CONFIG } from "@/config/theme.config";
+import { urduFont } from "@/fonts";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -16,7 +17,7 @@ export default function RootLayout({
   const themeVars = getThemeCssVariables(THEME_CONFIG) as React.CSSProperties;
 
   return (
-    <html lang="en">
+    <html lang="en" className={urduFont.variable}>
       <body
         style={{
           ...themeVars,
