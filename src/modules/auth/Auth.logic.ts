@@ -1,4 +1,4 @@
-import { ErpSettingsState, UserAccount } from "@/types/erp.types";
+import { ErpSettingsState, PaidServiceStatus, UserAccount } from "@/types/erp.types";
 
 export type AuthMode = "login" | "signup";
 
@@ -205,10 +205,13 @@ export function isPaidServiceLocked(settings: ErpSettingsState): boolean {
 
   if (paid.isSoftwareAdmin) return false;
 
+  const statusValue = String(paid.status ?? "");
   if (
     paid.isPaid === false ||
-    paid.status === "unpaid" ||
-    paid.status === "locked"
+    statusValue === "unpaid" ||
+    statusValue === "locked" ||
+    statusValue === "expired" ||
+    statusValue === "suspended"
   ) {
     return true;
   }
@@ -269,6 +272,14 @@ export function authenticateUser(
     !settings.paidService?.isPaid &&
     (!existingTrial || Date.now() > existingTrial.expiresAt);
 
+  const nextStatus: PaidServiceStatus = isAdminLogin
+    ? settings.paidService?.status ?? "active"
+    : settings.paidService?.isPaid
+      ? "active"
+      : trialExpired
+        ? "expired"
+        : settings.paidService?.status ?? "active";
+
   const nextSettings: ErpSettingsState = {
     ...settings,
     security: {
@@ -282,13 +293,7 @@ export function authenticateUser(
     paidService: {
       ...settings.paidService,
       isSoftwareAdmin: Boolean(isAdminLogin),
-      status: isAdminLogin
-        ? settings.paidService?.status ?? "active"
-        : settings.paidService?.isPaid
-          ? "active"
-          : trialExpired
-            ? "locked"
-            : settings.paidService?.status ?? "active",
+      status: nextStatus,
     },
   };
 
@@ -337,19 +342,25 @@ export function registerUserAccount(
   const isAdminUser = Boolean(adminEmail) && email === adminEmail;
 
   const newUserId = `usr-${Date.now()}`;
+  const baseUsername =
+    email.split("@")[0]?.replace(/[^a-z0-9._-]/gi, "") || `user${Date.now()}`;
+  const defaultWarehouseId =
+    Array.isArray(settings.warehouses) && settings.warehouses[0]?.id
+      ? settings.warehouses[0].id
+      : "wh-w01";
+
   const newUser: UserAccount = {
     id: newUserId,
-    name: fullName,
+    fullName,
+    username: baseUsername,
     email,
     phone,
     password: password.trim(),
     roleId:
       payload.roleId ||
       (isAdminUser ? "role-admin" : settings.roles?.[1]?.id || "role-staff"),
+    assignedWarehouseId: defaultWarehouseId,
     isActive: true,
-    warehouseIds: Array.isArray(settings.warehouses)
-      ? settings.warehouses.map((w) => w.id)
-      : [],
   };
 
   const registry = loadTrialRegistry();
@@ -375,6 +386,14 @@ export function registerUserAccount(
     !settings.paidService?.isPaid &&
     (trialAlreadyUsedBefore || now > trialEntry.expiresAt);
 
+  const nextStatus: PaidServiceStatus = isAdminUser
+    ? settings.paidService?.status ?? "active"
+    : settings.paidService?.isPaid
+      ? "active"
+      : trialExpired
+        ? "expired"
+        : "active";
+
   const nextSettings: ErpSettingsState = {
     ...settings,
     users: [...existingUsers, newUser],
@@ -388,13 +407,7 @@ export function registerUserAccount(
     paidService: {
       ...settings.paidService,
       isSoftwareAdmin: Boolean(isAdminUser),
-      status: isAdminUser
-        ? settings.paidService?.status ?? "active"
-        : settings.paidService?.isPaid
-          ? "active"
-          : trialExpired
-            ? "locked"
-            : "active",
+      status: nextStatus,
     },
   };
 

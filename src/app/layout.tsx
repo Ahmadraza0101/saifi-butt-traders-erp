@@ -14,7 +14,10 @@ export default function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const themeVars = getThemeCssVariables(THEME_CONFIG) as React.CSSProperties;
+  const themeVars = getThemeCssVariables(
+    THEME_CONFIG.defaultMode,
+    THEME_CONFIG
+  ) as React.CSSProperties;
 
   return (
     <html lang="en" className={urduFont.variable}>

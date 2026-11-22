@@ -11,6 +11,13 @@ export type TabId =
 
 export type PriceTierKey = "wholesale" | "retail" | "distributor";
 
+export type PaymentModeKey =
+  | "cash"
+  | "bankTransfer"
+  | "cheque"
+  | "mobileWallet"
+  | "creditAccount";
+
 export type PermissionAction = "view" | "create" | "edit" | "delete";
 
 export interface TabPermissionConfig {
@@ -39,7 +46,11 @@ export interface SystemUser {
   isActive: boolean;
 }
 
+export type UserAccount = SystemUser;
+
 export type PaidClientStatus = "active" | "expired" | "suspended";
+
+export type PaidServiceStatus = PaidClientStatus | "paid" | "unpaid" | "trial";
 
 export interface PaidClientLicense {
   id: string;
@@ -62,6 +73,8 @@ export interface PaidServiceSettings {
   autoLockOnExpiry: boolean;
   expiredBlockMessage: string;
   clients: PaidClientLicense[];
+  isPaid?: boolean;
+  status?: PaidServiceStatus;
 }
 
 export interface NavTabItem {

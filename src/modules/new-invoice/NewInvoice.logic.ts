@@ -5,6 +5,8 @@ import {
   InventoryItemRecord,
 } from "@/modules/inventory/Inventory.logic";
 
+export type InvoicePaymentModeKey = PaymentModeKey;
+
 export interface InvoiceLineItem {
   id: string;
   itemId: string;
@@ -36,7 +38,7 @@ export interface SavedInvoiceRecord {
   customerName: string;
   customerPhone: string;
   salesAgentId: string;
-  paymentMode: PaymentModeKey;
+  paymentMode: InvoicePaymentModeKey;
   items: InvoiceLineItem[];
   totals: InvoiceTotals;
   notes: string;
@@ -55,9 +57,9 @@ export function formatInvoiceNumber(
 
 export function getAvailablePaymentModes(
   settings: ErpSettingsState
-): { key: PaymentModeKey; label: string }[] {
+): { key: InvoicePaymentModeKey; label: string }[] {
   const modes = settings.paymentMethods;
-  const list: { key: PaymentModeKey; label: string }[] = [];
+  const list: { key: InvoicePaymentModeKey; label: string }[] = [];
 
   if (modes?.cash !== false) list.push({ key: "cash", label: "Cash" });
   if (modes?.bankTransfer)
@@ -174,7 +176,7 @@ export function validateAndBuildInvoice(params: {
   customerName: string;
   customerPhone: string;
   salesAgentId: string;
-  paymentMode: PaymentModeKey;
+  paymentMode: InvoicePaymentModeKey;
   lines: InvoiceLineItem[];
   notes: string;
   catalogItems?: InventoryItemRecord[];
@@ -216,37 +218,6 @@ export function validateAndBuildInvoice(params: {
       ? catalogItems
       : getItemsFromSettings(settings);
 
-  const nextCatalog = sourceCatalog.map((catItem) => {
-    const matchingLines = lines.filter((l) => l.itemId === catItem.id);
-    if (matchingLines.length === 0) return catItem;
-
-    const totalDeductQty = matchingLines.reduce(
-      (sum, l) => sum + Number(l.qty || 0),
-      0
-    );
-    const currentWhStock = getItemTotalStock(catItem, warehouseId);
-
-    if (!allowNegativeStock && currentWhStock < totalDeductQty) {
-      return catItem;
-    }
-
-    const updatedStockByWarehouse = {
-      ...(catItem.stockByWarehouse || {}),
-      [warehouseId]: currentWhStock - totalDeductQty,
-    };
-
-    const nextTotalStock = Object.values(updatedStockByWarehouse).reduce(
-      (sum, val) => sum + Number(val || 0),
-      0
-    );
-
-    return {
-      ...catItem,
-      stockByWarehouse: updatedStockByWarehouse,
-      stock: nextTotalStock,
-    };
-  });
-
   if (!allowNegativeStock) {
     for (const line of lines) {
       const catItem = sourceCatalog.find((c) => c.id === line.itemId);
@@ -261,6 +232,32 @@ export function validateAndBuildInvoice(params: {
       }
     }
   }
+
+  const nextCatalog: InventoryItemRecord[] = sourceCatalog.map((catItem) => {
+    const matchingLines = lines.filter((l) => l.itemId === catItem.id);
+    if (matchingLines.length === 0) return catItem;
+
+    const totalDeductQty = matchingLines.reduce(
+      (acc: number, l) => acc + Number(l.qty || 0),
+      0
+    );
+
+    const prevMap =
+      catItem.warehouseStock && typeof catItem.warehouseStock === "object"
+        ? catItem.warehouseStock
+        : {};
+
+    const currentWhQty = Number(prevMap[warehouseId] ?? 0);
+    const nextWhQty = currentWhQty - totalDeductQty;
+
+    return {
+      ...catItem,
+      warehouseStock: {
+        ...prevMap,
+        [warehouseId]: allowNegativeStock ? nextWhQty : Math.max(0, nextWhQty),
+      },
+    };
+  });
 
   const totals = calculateInvoiceTotals(lines, settings);
   const invoiceNumber = formatInvoiceNumber(settings, warehouseId);
