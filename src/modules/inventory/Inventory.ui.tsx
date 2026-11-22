@@ -427,9 +427,8 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                 color: "var(--sbt-text-main)",
                 border: "1px solid var(--sbt-border)",
                 borderRadius: "var(--sbt-input-radius)",
-                fontFamily: "'Jameel Noori Nastaleeq', serif",
               }}
-              className="px-2.5 py-1.5 text-sm outline-none"
+              className="font-urdu px-2.5 py-1.5 text-sm outline-none"
             />
 
             <input
@@ -749,13 +748,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                       {item.sku}
                     </td>
                     <td className="py-2 px-3 font-semibold">{item.name}</td>
-                    <td
-                      dir="rtl"
-                      style={{
-                        fontFamily: "'Jameel Noori Nastaleeq', serif",
-                      }}
-                      className="py-2 px-3 text-sm"
-                    >
+                    <td dir="rtl" className="font-urdu py-2 px-3 text-sm">
                       {item.urduName || "—"}
                     </td>
                     <td

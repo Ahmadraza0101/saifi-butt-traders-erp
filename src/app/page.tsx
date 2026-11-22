@@ -12,11 +12,38 @@ import {
 } from "@/config/theme.config";
 import { AuthUi } from "@/modules/auth/Auth.ui";
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
+import { DashboardUi } from "@/modules/dashboard/Dashboard.ui";
 import {
   getItemsFromSettings,
   InventoryItemRecord,
 } from "@/modules/inventory/Inventory.logic";
 import { InventoryUi } from "@/modules/inventory/Inventory.ui";
+import { NewInvoiceUi } from "@/modules/new-invoice/NewInvoice.ui";
+import { SavedInvoiceRecord } from "@/modules/new-invoice/NewInvoice.logic";
+import { InvoiceHistoryUi } from "@/modules/invoice-history/InvoiceHistory.ui";
+import {
+  loadPersistedInvoices,
+  persistInvoices,
+} from "@/modules/invoice-history/InvoiceHistory.logic";
+import { CustomerLedgerUi } from "@/modules/customer-ledger/CustomerLedger.ui";
+import {
+  CustomerLedgerAccount,
+  loadPersistedCustomerLedger,
+  persistCustomerLedger,
+} from "@/modules/customer-ledger/CustomerLedger.logic";
+import { SupplierLedgerUi } from "@/modules/supplier-ledger/SupplierLedger.ui";
+import {
+  loadPersistedSupplierLedger,
+  persistSupplierLedger,
+  SupplierLedgerAccount,
+} from "@/modules/supplier-ledger/SupplierLedger.logic";
+import { ExpensesUi } from "@/modules/expenses/Expenses.ui";
+import {
+  ExpenseRecord,
+  loadPersistedExpenses,
+  persistExpenses,
+} from "@/modules/expenses/Expenses.logic";
+import { ReportsUi } from "@/modules/reports/Reports.ui";
 import {
   canUserAccessTab,
   DEFAULT_ERP_SETTINGS,
@@ -90,6 +117,14 @@ export default function HomePage() {
   const [inventoryItems, setInventoryItems] = useState<InventoryItemRecord[]>(
     []
   );
+  const [invoices, setInvoices] = useState<SavedInvoiceRecord[]>([]);
+  const [customerAccounts, setCustomerAccounts] = useState<
+    CustomerLedgerAccount[]
+  >([]);
+  const [supplierAccounts, setSupplierAccounts] = useState<
+    SupplierLedgerAccount[]
+  >([]);
+  const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
 
   useEffect(() => {
     document.documentElement.style.overflow = "hidden";
@@ -120,9 +155,17 @@ export default function HomePage() {
         "dashboard";
 
     const loadedInventory = loadPersistedInventory(normalizedLoaded);
+    const loadedInvoices = loadPersistedInvoices();
+    const loadedCustomers = loadPersistedCustomerLedger();
+    const loadedSuppliers = loadPersistedSupplierLedger();
+    const loadedExpenses = loadPersistedExpenses();
 
     setSettings(normalizedLoaded);
     setInventoryItems(loadedInventory);
+    setInvoices(loadedInvoices);
+    setCustomerAccounts(loadedCustomers);
+    setSupplierAccounts(loadedSuppliers);
+    setExpenses(loadedExpenses);
     setSelectedWarehouseId(validWh);
     setThemeMode(resolvedMode);
     setActiveTab(initialTab);
@@ -146,6 +189,49 @@ export default function HomePage() {
         // ignore storage quota errors
       }
     }
+  };
+
+  const handleInvoicesChange = (nextInvoices: SavedInvoiceRecord[]) => {
+    setInvoices(nextInvoices);
+    persistInvoices(nextInvoices);
+  };
+
+  const handleInvoiceCreated = (invoice: SavedInvoiceRecord) => {
+    setInvoices((prev) => {
+      const nextList = [invoice, ...prev];
+      persistInvoices(nextList);
+      return nextList;
+    });
+
+    const nextSeq = Number(settings.billing?.nextInvoiceSequence || 1) + 1;
+    const updatedSettings: ErpSettingsState = {
+      ...settings,
+      billing: {
+        ...settings.billing,
+        nextInvoiceSequence: nextSeq,
+      },
+    };
+    setSettings(updatedSettings);
+    persistSettings(updatedSettings);
+  };
+
+  const handleCustomerAccountsChange = (
+    nextAccounts: CustomerLedgerAccount[]
+  ) => {
+    setCustomerAccounts(nextAccounts);
+    persistCustomerLedger(nextAccounts);
+  };
+
+  const handleSupplierAccountsChange = (
+    nextAccounts: SupplierLedgerAccount[]
+  ) => {
+    setSupplierAccounts(nextAccounts);
+    persistSupplierLedger(nextAccounts);
+  };
+
+  const handleExpensesChange = (nextExpenses: ExpenseRecord[]) => {
+    setExpenses(nextExpenses);
+    persistExpenses(nextExpenses);
   };
 
   const handleSelectWarehouse = (warehouseId: string) => {
@@ -312,7 +398,20 @@ export default function HomePage() {
         style={{ maxWidth: "var(--sbt-max-width)" }}
         className="mx-auto w-full flex-1 overflow-hidden px-4 py-3"
       >
-        {activeTab === "settings" ? (
+        {activeTab === "dashboard" ? (
+          <div className="h-full overflow-hidden">
+            <DashboardUi
+              settings={settings}
+              invoices={invoices}
+              expenses={expenses}
+              customerAccounts={customerAccounts}
+              supplierAccounts={supplierAccounts}
+              inventoryItems={inventoryItems}
+              selectedWarehouseId={selectedWarehouseId}
+              onNavigateTab={setActiveTab}
+            />
+          </div>
+        ) : activeTab === "settings" ? (
           <div className="h-full overflow-hidden">
             <SettingsUi
               settings={settings}
@@ -328,6 +427,64 @@ export default function HomePage() {
               items={inventoryItems}
               selectedWarehouseId={selectedWarehouseId}
               onItemsChange={handleInventoryChange}
+            />
+          </div>
+        ) : activeTab === "new-invoice" ? (
+          <div className="h-full overflow-hidden">
+            <NewInvoiceUi
+              settings={settings}
+              catalogItems={inventoryItems}
+              selectedWarehouseId={selectedWarehouseId}
+              onInventoryChange={handleInventoryChange}
+              onInvoiceCreated={handleInvoiceCreated}
+            />
+          </div>
+        ) : activeTab === "invoice-history" ? (
+          <div className="h-full overflow-hidden">
+            <InvoiceHistoryUi
+              settings={settings}
+              invoices={invoices}
+              selectedWarehouseId={selectedWarehouseId}
+              onInvoicesChange={handleInvoicesChange}
+            />
+          </div>
+        ) : activeTab === "customer-ledger" ? (
+          <div className="h-full overflow-hidden">
+            <CustomerLedgerUi
+              settings={settings}
+              accounts={customerAccounts}
+              selectedWarehouseId={selectedWarehouseId}
+              onAccountsChange={handleCustomerAccountsChange}
+            />
+          </div>
+        ) : activeTab === "supplier-ledger" ? (
+          <div className="h-full overflow-hidden">
+            <SupplierLedgerUi
+              settings={settings}
+              accounts={supplierAccounts}
+              selectedWarehouseId={selectedWarehouseId}
+              onAccountsChange={handleSupplierAccountsChange}
+            />
+          </div>
+        ) : activeTab === "expenses" ? (
+          <div className="h-full overflow-hidden">
+            <ExpensesUi
+              settings={settings}
+              expenses={expenses}
+              selectedWarehouseId={selectedWarehouseId}
+              onExpensesChange={handleExpensesChange}
+            />
+          </div>
+        ) : activeTab === "reports" ? (
+          <div className="h-full overflow-hidden">
+            <ReportsUi
+              settings={settings}
+              invoices={invoices}
+              expenses={expenses}
+              customerAccounts={customerAccounts}
+              supplierAccounts={supplierAccounts}
+              inventoryItems={inventoryItems}
+              selectedWarehouseId={selectedWarehouseId}
             />
           </div>
         ) : (
@@ -353,7 +510,7 @@ export default function HomePage() {
               variant="secondary"
               onClick={() => setActiveTab("settings")}
             >
-              Paid Service Settings
+              Settings
             </ActionButton>
             <ActionButton variant="secondary" onClick={handleLogout}>
               Logout
