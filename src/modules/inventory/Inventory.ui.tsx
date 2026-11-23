@@ -1,28 +1,31 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
   Coins,
+  Filter,
   Lock,
   PackagePlus,
-  Pencil,
   Plus,
+  RefreshCw,
+  RotateCcw,
   Search,
-  SlidersHorizontal,
-  TriangleAlert,
+  Trash2,
   Warehouse,
 } from "lucide-react";
-import { ActionButton, SelectInput } from "@/components/ui";
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
 import { ErpSettingsState } from "@/types/erp.types";
 import {
-  adjustItemStock,
+  adjustItemStockWithUnits,
   calculateInventorySummary,
   filterInventoryItems,
-  getItemTotalStock,
+  formatCleanNumber,
   getItemsFromSettings,
+  getItemTotalStock,
+  getItemUnitBreakdown,
+  getUniqueInventoryCategories,
   InventoryItemRecord,
   upsertInventoryItem,
 } from "./Inventory.logic";
@@ -32,6 +35,38 @@ interface InventoryUiProps {
   items?: InventoryItemRecord[];
   selectedWarehouseId?: string;
   onItemsChange?: (nextItems: InventoryItemRecord[]) => void;
+}
+
+const BOX_STYLE: React.CSSProperties = {
+  backgroundColor: "var(--sbt-input-bg)",
+  color: "var(--sbt-text-main)",
+  border: "1px solid var(--sbt-border)",
+  borderRadius: "var(--sbt-input-radius)",
+  height: "36px",
+  minHeight: "36px",
+  maxHeight: "36px",
+  lineHeight: "34px",
+  width: "100%",
+  boxSizing: "border-box",
+  overflow: "hidden",
+};
+
+const INPUT_CLASS =
+  "px-3 text-xs outline-none transition-colors focus:border-sky-500/70 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none";
+
+const PANEL_STYLE: React.CSSProperties = {
+  backgroundColor: "var(--sbt-card-bg)",
+  border: "1px solid var(--sbt-border)",
+  borderRadius: "var(--sbt-card-radius)",
+};
+
+function getToggleButtonStyle(active: boolean): React.CSSProperties {
+  return {
+    backgroundColor: active ? "var(--sbt-primary)" : "var(--sbt-card-bg)",
+    color: active ? "#ffffff" : "var(--sbt-text-main)",
+    border: `1px solid ${active ? "var(--sbt-primary)" : "var(--sbt-border)"}`,
+    borderRadius: "var(--sbt-input-radius)",
+  };
 }
 
 export const InventoryUi: React.FC<InventoryUiProps> = ({
@@ -46,6 +81,12 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       : getItemsFromSettings(settings)
   );
 
+  useEffect(() => {
+    if (externalItems) {
+      setLocalItems(externalItems);
+    }
+  }, [externalItems]);
+
   const items = externalItems ?? localItems;
   const locked = isPaidServiceLocked(settings);
 
@@ -59,48 +100,100 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       ? selectedWarehouseId
       : warehouses[0]?.id || "wh-main";
 
-  const [search, setSearch] = useState("");
-  const [categoryFilter, setCategoryFilter] = useState("ALL");
-  const [stockFilter, setStockFilter] = useState<"ALL" | "LOW" | "OUT">("ALL");
-
+  // Collapsible sections (hidden by default so table gets maximum space)
   const [showItemForm, setShowItemForm] = useState(false);
+  const [showUpdateStock, setShowUpdateStock] = useState(false);
+  const [showFilters, setShowFilters] = useState(false);
   const [editingItemId, setEditingItemId] = useState<string | undefined>(
     undefined
   );
-  const [sku, setSku] = useState("");
+
+  // Add/Edit item form states
   const [name, setName] = useState("");
   const [urduName, setUrduName] = useState("");
-  const [category, setCategory] = useState("General");
-  const [unit, setUnit] = useState("pcs");
+  const [category, setCategory] = useState("");
+  const [masterUnit, setMasterUnit] = useState("Carton");
+  const [subUnit, setSubUnit] = useState("Box");
+  const [subUnitQty, setSubUnitQty] = useState("");
+  const [innerQty, setInnerQty] = useState("");
   const [costPrice, setCostPrice] = useState("");
   const [salePrice, setSalePrice] = useState("");
-  const [reorderLevel, setReorderLevel] = useState("");
-  const [initialQty, setInitialQty] = useState("");
-  const [formWhId, setFormWhId] = useState(defaultWhId);
 
-  const [adjustItemId, setAdjustItemId] = useState<string>("");
-  const [adjustWhId, setAdjustWhId] = useState<string>(defaultWhId);
-  const [adjustDelta, setAdjustDelta] = useState<string>("");
+  // Filter states
+  const [filterSearch, setFilterSearch] = useState("");
+  const [selectedCategory, setSelectedCategory] = useState("ALL");
+  const [stockFilter, setStockFilter] = useState<"ALL" | "LOW" | "OUT">("ALL");
 
+  // Update stock states
+  const [adjustSearch, setAdjustSearch] = useState("");
+  const [adjustItemId, setAdjustItemId] = useState("");
+  const [adjustWhId, setAdjustWhId] = useState(defaultWhId);
+  const [adjustCartonDelta, setAdjustCartonDelta] = useState("");
+  const [adjustSubUnitDelta, setAdjustSubUnitDelta] = useState("");
+
+  // Row press & delete modal states
+  const [activeRowId, setActiveRowId] = useState<string | null>(null);
+  const [holdingRowId, setHoldingRowId] = useState<string | null>(null);
+  const [pendingDeleteItem, setPendingDeleteItem] =
+    useState<InventoryItemRecord | null>(null);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Auto-dismissing status banner (2 seconds)
   const [feedback, setFeedback] = useState<{
     type: "error" | "success";
     message: string;
   } | null>(null);
 
-  const commitItems = (next: InventoryItemRecord[]) => {
-    if (!externalItems) {
-      setLocalItems(next);
+  useEffect(() => {
+    if (selectedWarehouseId && selectedWarehouseId !== "ALL") {
+      setAdjustWhId(selectedWarehouseId);
+    } else if (!adjustWhId && warehouses[0]?.id) {
+      setAdjustWhId(warehouses[0].id);
     }
+  }, [selectedWarehouseId, warehouses, adjustWhId]);
+
+  useEffect(() => {
+    return () => {
+      if (holdTimerRef.current) {
+        clearTimeout(holdTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = setTimeout(() => setFeedback(null), 2000);
+    return () => clearTimeout(timer);
+  }, [feedback]);
+
+  const commitItems = (next: InventoryItemRecord[]) => {
+    setLocalItems(next);
     onItemsChange?.(next);
   };
 
-  const categories = useMemo(() => {
-    const set = new Set<string>(["General"]);
-    items.forEach((i) => {
-      if (i.category) set.add(i.category);
-    });
-    return Array.from(set);
-  }, [items]);
+  const resetFormFields = () => {
+    setEditingItemId(undefined);
+    setName("");
+    setUrduName("");
+    setCategory("");
+    setMasterUnit("Carton");
+    setSubUnit("Box");
+    setSubUnitQty("");
+    setInnerQty("");
+    setCostPrice("");
+    setSalePrice("");
+  };
+
+  const resetAllFilters = () => {
+    setFilterSearch("");
+    setSelectedCategory("ALL");
+    setStockFilter("ALL");
+  };
+
+  const categoryOptions = useMemo(
+    () => getUniqueInventoryCategories(items),
+    [items]
+  );
 
   const summary = useMemo(
     () => calculateInventorySummary(items, selectedWarehouseId),
@@ -110,15 +203,52 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   const filteredItems = useMemo(
     () =>
       filterInventoryItems(items, {
-        search,
-        category: categoryFilter,
+        search: filterSearch,
+        category: selectedCategory,
         stockFilter,
         selectedWarehouseId,
       }),
-    [items, search, categoryFilter, stockFilter, selectedWarehouseId]
+    [items, filterSearch, selectedCategory, stockFilter, selectedWarehouseId]
   );
 
-  const openCreateForm = () => {
+  const matchingAdjustItems = useMemo(() => {
+    const q = adjustSearch.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (it) =>
+        it.name.toLowerCase().includes(q) ||
+        it.sku.toLowerCase().includes(q) ||
+        (it.urduName || "").toLowerCase().includes(q)
+    );
+  }, [items, adjustSearch]);
+
+  const handleAdjustSearchChange = (val: string) => {
+    setAdjustSearch(val);
+    const trimmed = val.trim().toLowerCase();
+    if (!trimmed) {
+      setAdjustItemId("");
+      return;
+    }
+    const exactMatch = items.find(
+      (it) =>
+        it.sku.toLowerCase() === trimmed ||
+        it.name.toLowerCase() === trimmed ||
+        `${it.sku} - ${it.name}`.toLowerCase() === trimmed
+    );
+    if (exactMatch) {
+      setAdjustItemId(exactMatch.id);
+    } else if (matchingAdjustItems.length === 1) {
+      setAdjustItemId(matchingAdjustItems[0].id);
+    } else {
+      setAdjustItemId("");
+    }
+  };
+
+  const handleToggleAddItem = () => {
+    if (showItemForm) {
+      setShowItemForm(false);
+      return;
+    }
     if (locked) {
       setFeedback({
         type: "error",
@@ -128,57 +258,39 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       });
       return;
     }
-    setEditingItemId(undefined);
-    setSku("");
-    setName("");
-    setUrduName("");
-    setCategory("");
-    setUnit("");
-    setCostPrice("");
-    setSalePrice("");
-    setReorderLevel("");
-    setInitialQty("");
-    setFormWhId(defaultWhId);
-    setShowItemForm(true);
-    setFeedback(null);
-  };
-
-  const openEditForm = (item: InventoryItemRecord) => {
-    if (locked) {
-      setFeedback({
-        type: "error",
-        message:
-          settings.paidService?.expiredBlockMessage ||
-          "Paid service is locked. Upgrade subscription to edit items.",
-      });
-      return;
-    }
-    setEditingItemId(item.id);
-    setSku(item.sku);
-    setName(item.name);
-    setUrduName(item.urduName || "");
-    setCategory(item.category || "General");
-    setUnit(item.unit || "pcs");
-    setCostPrice(item.costPrice ? String(item.costPrice) : "");
-    setSalePrice(item.salePrice ? String(item.salePrice) : "");
-    setReorderLevel(item.reorderLevel ? String(item.reorderLevel) : "");
+    resetFormFields();
     setShowItemForm(true);
     setFeedback(null);
   };
 
   const handleSaveItem = () => {
+    const sku =
+      items.find((i) => i.id === editingItemId)?.sku ||
+      `ITM-${String(items.length + 1).padStart(3, "0")}-${Date.now()
+        .toString()
+        .slice(-3)}`;
+
     const res = upsertInventoryItem(settings, items, {
       id: editingItemId,
       sku,
       name,
       urduName,
-      category: category || "General",
-      unit: unit || "pcs",
+      category,
+      unit: "pcs",
+      packType: subUnit,
+      masterUnit,
+      subUnit,
+      subUnitQty: Number(subUnitQty || 0),
+      innerQty: Number(innerQty || 0),
       costPrice: Number(costPrice || 0),
       salePrice: Number(salePrice || 0),
-      reorderLevel: Number(reorderLevel || 5),
-      warehouseId: formWhId,
-      initialQty: Number(initialQty || 0),
+      reorderLevel: items.find((i) => i.id === editingItemId)?.reorderLevel ?? 5,
+      warehouseId: adjustWhId || defaultWhId,
+      initialQty:
+        !editingItemId && (Number(subUnitQty || 0) > 0 || Number(innerQty || 0) > 0)
+          ? Math.max(1, Number(subUnitQty || 1)) *
+            Math.max(1, Number(innerQty || 1))
+          : 0,
     });
 
     if (!res.ok || !res.nextItems) {
@@ -189,8 +301,9 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       return;
     }
 
+    resetAllFilters();
     commitItems(res.nextItems);
-    setShowItemForm(false);
+    resetFormFields();
     setFeedback({
       type: "success",
       message: editingItemId ? "Item updated." : "New item added to inventory.",
@@ -198,26 +311,97 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   };
 
   const handleApplyAdjust = () => {
-    if (!adjustItemId) {
-      setFeedback({ type: "error", message: "Select an item to adjust stock." });
-      return;
-    }
-    const res = adjustItemStock(settings, items, {
-      itemId: adjustItemId,
-      warehouseId: adjustWhId || defaultWhId,
-      deltaQty: Number(adjustDelta),
-    });
-    if (!res.ok || !res.nextItems) {
+    const resolvedItem =
+      items.find((it) => it.id === adjustItemId) || matchingAdjustItems[0];
+
+    if (!resolvedItem) {
       setFeedback({
         type: "error",
-        message: res.error || "Stock adjustment failed.",
+        message: "Search and select a valid item by name or code.",
       });
       return;
     }
+
+    const res = adjustItemStockWithUnits(settings, items, {
+      itemId: resolvedItem.id,
+      warehouseId: adjustWhId || defaultWhId,
+      cartonQty: Number(adjustCartonDelta || 0),
+      subUnitQty: Number(adjustSubUnitDelta || 0),
+    });
+
+    if (!res.ok || !res.nextItems) {
+      setFeedback({
+        type: "error",
+        message: res.error || "Stock update failed.",
+      });
+      return;
+    }
+
     commitItems(res.nextItems);
-    setAdjustDelta("");
-    setFeedback({ type: "success", message: "Warehouse stock updated." });
+    setAdjustCartonDelta("");
+    setAdjustSubUnitDelta("");
+    setFeedback({
+      type: "success",
+      message: `Added ${res.addedPieces ?? 0} pcs to warehouse stock.`,
+    });
   };
+
+  const startRowPress = (itemId: string) => {
+    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    setHoldingRowId(itemId);
+    holdTimerRef.current = setTimeout(() => {
+      setActiveRowId(itemId);
+      setHoldingRowId(null);
+    }, 400);
+  };
+
+  const endRowPress = (itemId: string) => {
+    if (holdTimerRef.current) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    if (holdingRowId === itemId) {
+      setHoldingRowId(null);
+      setActiveRowId((prev) => (prev === itemId ? null : itemId));
+    }
+  };
+
+  const requestDeleteItem = (item: InventoryItemRecord) => {
+    if (locked) {
+      setFeedback({
+        type: "error",
+        message:
+          settings.paidService?.expiredBlockMessage ||
+          "Paid service is locked. Upgrade subscription to delete items.",
+      });
+      return;
+    }
+    setPendingDeleteItem(item);
+  };
+
+  const confirmDeleteItem = () => {
+    if (!pendingDeleteItem) return;
+    const target = pendingDeleteItem;
+    commitItems(items.filter((it) => it.id !== target.id));
+
+    if (activeRowId === target.id) setActiveRowId(null);
+    if (editingItemId === target.id) resetFormFields();
+    if (adjustItemId === target.id) {
+      setAdjustItemId("");
+      setAdjustSearch("");
+    }
+
+    setPendingDeleteItem(null);
+    setFeedback({
+      type: "success",
+      message: `Deleted "${target.name}".`,
+    });
+  };
+
+  const hasActiveFilter =
+    filterSearch.trim() !== "" ||
+    selectedCategory !== "ALL" ||
+    stockFilter !== "ALL";
 
   return (
     <div
@@ -225,9 +409,59 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         backgroundColor: "var(--sbt-page-bg)",
         color: "var(--sbt-text-main)",
       }}
-      className="h-full w-full flex flex-col gap-3 overflow-hidden"
+      className="h-full w-full flex flex-col gap-3 overflow-hidden relative"
     >
-      {/* Lock Banner if Paid Service Locked */}
+      {/* Delete Confirmation Pop-up */}
+      {pendingDeleteItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div style={PANEL_STYLE} className="w-full max-w-sm p-4 space-y-3 shadow-xl">
+            <div className="flex items-center gap-2 text-sm font-bold">
+              <Trash2
+                style={{ color: "var(--sbt-danger)" }}
+                className="h-4 w-4 shrink-0"
+              />
+              <span>Confirm Delete</span>
+            </div>
+            <p
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="text-xs leading-relaxed"
+            >
+              Are you sure you want to delete{" "}
+              <span
+                style={{ color: "var(--sbt-text-main)" }}
+                className="font-semibold"
+              >
+                {pendingDeleteItem.sku} - {pendingDeleteItem.name}
+              </span>
+              ? This action cannot be undone.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteItem(null)}
+                style={BOX_STYLE}
+                className="px-3 text-xs font-medium cursor-pointer w-auto"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteItem}
+                style={{
+                  backgroundColor: "var(--sbt-danger)",
+                  color: "#ffffff",
+                  borderRadius: "var(--sbt-input-radius)",
+                }}
+                className="h-8 px-3.5 text-xs font-semibold cursor-pointer"
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Lock Notice */}
       {locked && (
         <div
           style={{
@@ -246,7 +480,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         </div>
       )}
 
-      {/* Feedback Banner */}
+      {/* Auto-Dismissing Feedback Banner */}
       {feedback && (
         <div
           style={{
@@ -260,36 +494,20 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             color: feedback.type === "error" ? "var(--sbt-danger)" : "#10b981",
             borderRadius: "var(--sbt-input-radius)",
           }}
-          className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs shrink-0"
+          className="flex items-center gap-2 px-3 py-1.5 text-xs shrink-0"
         >
-          <div className="flex items-center gap-2">
-            {feedback.type === "error" ? (
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            ) : (
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-            )}
-            <span>{feedback.message}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setFeedback(null)}
-            className="text-[11px] underline cursor-pointer"
-          >
-            Dismiss
-          </button>
+          {feedback.type === "error" ? (
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+          )}
+          <span>{feedback.message}</span>
         </div>
       )}
 
       {/* KPI Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 shrink-0">
-        <div
-          style={{
-            backgroundColor: "var(--sbt-card-bg)",
-            border: "1px solid var(--sbt-border)",
-            borderRadius: "var(--sbt-card-radius)",
-          }}
-          className="p-3"
-        >
+        <div style={PANEL_STYLE} className="p-3">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
             className="text-[11px] flex items-center justify-between"
@@ -300,14 +518,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
           <div className="text-base font-bold mt-1">{summary.totalSkus}</div>
         </div>
 
-        <div
-          style={{
-            backgroundColor: "var(--sbt-card-bg)",
-            border: "1px solid var(--sbt-border)",
-            borderRadius: "var(--sbt-card-radius)",
-          }}
-          className="p-3"
-        >
+        <div style={PANEL_STYLE} className="p-3">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
             className="text-[11px] flex items-center justify-between"
@@ -318,14 +529,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
           <div className="text-base font-bold mt-1">{summary.totalUnits}</div>
         </div>
 
-        <div
-          style={{
-            backgroundColor: "var(--sbt-card-bg)",
-            border: "1px solid var(--sbt-border)",
-            borderRadius: "var(--sbt-card-radius)",
-          }}
-          className="p-3"
-        >
+        <div style={PANEL_STYLE} className="p-3">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
             className="text-[11px] flex items-center justify-between"
@@ -338,20 +542,13 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
           </div>
         </div>
 
-        <div
-          style={{
-            backgroundColor: "var(--sbt-card-bg)",
-            border: "1px solid var(--sbt-border)",
-            borderRadius: "var(--sbt-card-radius)",
-          }}
-          className="p-3"
-        >
+        <div style={PANEL_STYLE} className="p-3">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
             className="text-[11px] flex items-center justify-between"
           >
             <span>Low / Out of Stock</span>
-            <TriangleAlert className="h-3.5 w-3.5 text-amber-400" />
+            <Warehouse className="h-3.5 w-3.5 text-amber-400" />
           </div>
           <div className="text-base font-bold mt-1">
             <span className="text-amber-400">{summary.lowStockCount}</span>
@@ -363,345 +560,495 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         </div>
       </div>
 
-      {/* Add / Edit Item Compact Panel */}
-      {showItemForm && (
-        <div
-          style={{
-            backgroundColor: "var(--sbt-card-bg)",
-            border: "1px solid var(--sbt-border)",
-            borderRadius: "var(--sbt-card-radius)",
-          }}
-          className="p-3 space-y-2.5 shrink-0"
+      {/* Single-Line Action Bar */}
+      <div className="flex items-center justify-end gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => setShowUpdateStock((prev) => !prev)}
+          style={getToggleButtonStyle(showUpdateStock)}
+          className="h-9 px-3.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
         >
+          <RefreshCw className="h-3.5 w-3.5" />
+          <span>Update Stock</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setShowFilters((prev) => !prev)}
+          style={getToggleButtonStyle(showFilters || hasActiveFilter)}
+          className="h-9 px-3.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+        >
+          <Filter className="h-3.5 w-3.5" />
+          <span>Filter</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleToggleAddItem}
+          disabled={locked}
+          style={getToggleButtonStyle(showItemForm)}
+          className="h-9 px-3.5 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors shrink-0"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>Add Item</span>
+        </button>
+      </div>
+
+      {/* Add Item Panel */}
+      {showItemForm && (
+        <div style={PANEL_STYLE} className="p-3.5 space-y-3 shrink-0">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold">
-              {editingItemId ? "Edit Item" : "New Inventory Item"}
+            <span className="text-xs font-bold tracking-wide uppercase">
+              {editingItemId ? "Edit Item" : "Add Item"}
             </span>
             <button
               type="button"
               onClick={() => setShowItemForm(false)}
               style={{ color: "var(--sbt-text-muted)" }}
-              className="text-xs cursor-pointer"
+              className="text-xs hover:underline cursor-pointer"
             >
               Close
             </button>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            <input
-              type="text"
-              placeholder="Item Code / SKU (e.g. ITM-001)"
-              value={sku}
-              onChange={(e) => setSku(e.target.value)}
-              style={{
-                backgroundColor: "var(--sbt-input-bg)",
-                color: "var(--sbt-text-main)",
-                border: "1px solid var(--sbt-border)",
-                borderRadius: "var(--sbt-input-radius)",
-              }}
-              className="px-2.5 py-1.5 text-xs outline-none"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Item Name
+              </label>
+              <input
+                type="text"
+                placeholder="Item Name"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              />
+            </div>
 
-            <input
-              type="text"
-              placeholder="Item Name in English (e.g. Register)"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              style={{
-                backgroundColor: "var(--sbt-input-bg)",
-                color: "var(--sbt-text-main)",
-                border: "1px solid var(--sbt-border)",
-                borderRadius: "var(--sbt-input-radius)",
-              }}
-              className="px-2.5 py-1.5 text-xs outline-none"
-            />
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Urdu Name
+              </label>
+              <input
+                type="text"
+                dir="rtl"
+                placeholder="اردو نام"
+                value={urduName}
+                onChange={(e) => setUrduName(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              />
+            </div>
 
-            <input
-              type="text"
-              dir="rtl"
-              placeholder="اردو نام (بل پر چھپنے کے لیے)"
-              value={urduName}
-              onChange={(e) => setUrduName(e.target.value)}
-              style={{
-                backgroundColor: "var(--sbt-input-bg)",
-                color: "var(--sbt-text-main)",
-                border: "1px solid var(--sbt-border)",
-                borderRadius: "var(--sbt-input-radius)",
-              }}
-              className="font-urdu px-2.5 py-1.5 text-sm outline-none"
-            />
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Category
+              </label>
+              <input
+                type="text"
+                placeholder="Category"
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              />
+            </div>
 
-            <input
-              type="text"
-              placeholder="Category (e.g. Stationary)"
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
-              style={{
-                backgroundColor: "var(--sbt-input-bg)",
-                color: "var(--sbt-text-main)",
-                border: "1px solid var(--sbt-border)",
-                borderRadius: "var(--sbt-input-radius)",
-              }}
-              className="px-2.5 py-1.5 text-xs outline-none"
-            />
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Master Unit
+              </label>
+              <select
+                aria-label="Master Unit"
+                value={masterUnit}
+                onChange={(e) => setMasterUnit(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              >
+                <option value="Carton">Carton</option>
+                <option value="Sack">Sack</option>
+              </select>
+            </div>
 
-            <input
-              type="text"
-              placeholder="Unit (pcs, kg, box, dozen)"
-              value={unit}
-              onChange={(e) => setUnit(e.target.value)}
-              style={{
-                backgroundColor: "var(--sbt-input-bg)",
-                color: "var(--sbt-text-main)",
-                border: "1px solid var(--sbt-border)",
-                borderRadius: "var(--sbt-input-radius)",
-              }}
-              className="px-2.5 py-1.5 text-xs outline-none"
-            />
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Sub Unit
+              </label>
+              <select
+                aria-label="Sub Unit"
+                value={subUnit}
+                onChange={(e) => setSubUnit(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              >
+                <option value="Box">Box</option>
+                <option value="Jar">Jar</option>
+                <option value="Sack">Sack</option>
+              </select>
+            </div>
 
-            <input
-              type="number"
-              placeholder="Purchase / Cost Price"
-              value={costPrice}
-              onChange={(e) => setCostPrice(e.target.value)}
-              style={{
-                backgroundColor: "var(--sbt-input-bg)",
-                color: "var(--sbt-text-main)",
-                border: "1px solid var(--sbt-border)",
-                borderRadius: "var(--sbt-input-radius)",
-              }}
-              className="px-2.5 py-1.5 text-xs outline-none"
-            />
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Sub Unit Qty
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                placeholder="Sub Unit Qty"
+                value={subUnitQty}
+                onChange={(e) => setSubUnitQty(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              />
+            </div>
 
-            <input
-              type="number"
-              placeholder="Sale Price"
-              value={salePrice}
-              onChange={(e) => setSalePrice(e.target.value)}
-              style={{
-                backgroundColor: "var(--sbt-input-bg)",
-                color: "var(--sbt-text-main)",
-                border: "1px solid var(--sbt-border)",
-                borderRadius: "var(--sbt-input-radius)",
-              }}
-              className="px-2.5 py-1.5 text-xs outline-none"
-            />
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Inner Qty
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                placeholder="Inner Qty"
+                value={innerQty}
+                onChange={(e) => setInnerQty(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              />
+            </div>
 
-            <input
-              type="number"
-              placeholder="Low Stock Alert Qty"
-              value={reorderLevel}
-              onChange={(e) => setReorderLevel(e.target.value)}
-              style={{
-                backgroundColor: "var(--sbt-input-bg)",
-                color: "var(--sbt-text-main)",
-                border: "1px solid var(--sbt-border)",
-                borderRadius: "var(--sbt-input-radius)",
-              }}
-              className="px-2.5 py-1.5 text-xs outline-none"
-            />
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Cost / Purchase
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                placeholder="Cost / Purchase"
+                value={costPrice}
+                onChange={(e) => setCostPrice(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              />
+            </div>
 
-            {!editingItemId && (
-              <div className="flex gap-1.5 sm:col-span-2">
-                <select
-                  aria-label="Opening Stock Warehouse"
-                  value={formWhId}
-                  onChange={(e) => setFormWhId(e.target.value)}
-                  style={{
-                    backgroundColor: "var(--sbt-input-bg)",
-                    color: "var(--sbt-text-main)",
-                    border: "1px solid var(--sbt-border)",
-                    borderRadius: "var(--sbt-input-radius)",
-                  }}
-                  className="px-2 py-1.5 text-xs outline-none flex-1 min-w-0"
-                >
-                  {warehouses.length > 0 ? (
-                    warehouses.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))
-                  ) : (
-                    <option value="wh-main">Main Warehouse</option>
-                  )}
-                </select>
-                <input
-                  type="number"
-                  placeholder="Opening Stock Qty"
-                  value={initialQty}
-                  onChange={(e) => setInitialQty(e.target.value)}
-                  style={{
-                    backgroundColor: "var(--sbt-input-bg)",
-                    color: "var(--sbt-text-main)",
-                    border: "1px solid var(--sbt-border)",
-                    borderRadius: "var(--sbt-input-radius)",
-                  }}
-                  className="w-36 px-2.5 py-1.5 text-xs outline-none"
-                />
-              </div>
-            )}
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Sale
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                placeholder="Sale"
+                value={salePrice}
+                onChange={(e) => setSalePrice(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              />
+            </div>
           </div>
 
-          <div className="flex justify-end">
-            <ActionButton
-              variant="primary"
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
               onClick={handleSaveItem}
               disabled={locked}
-              className="px-3.5 py-1.5 text-xs"
+              style={{
+                backgroundColor: "var(--sbt-primary)",
+                color: "#ffffff",
+                borderRadius: "var(--sbt-input-radius)",
+              }}
+              className="h-9 px-4 text-xs font-medium disabled:opacity-40 cursor-pointer transition-colors shrink-0"
             >
               <span>{editingItemId ? "Update Item" : "Save Item"}</span>
-            </ActionButton>
+            </button>
           </div>
         </div>
       )}
 
-      {/* Search, Filters, Quick Stock Adjust & Add Item Bar */}
-      <div
-        style={{
-          backgroundColor: "var(--sbt-card-bg)",
-          border: "1px solid var(--sbt-border)",
-          borderRadius: "var(--sbt-card-radius)",
-        }}
-        className="p-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
-      >
-        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
-          <div className="relative flex-1 min-w-[170px] max-w-xs">
-            <Search
+      {/* Update Stock Panel */}
+      {showUpdateStock && (
+        <div style={PANEL_STYLE} className="p-3 space-y-2.5 shrink-0">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold tracking-wide uppercase">
+              Update Stock
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowUpdateStock(false)}
               style={{ color: "var(--sbt-text-muted)" }}
-              className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-            />
-            <input
-              type="text"
-              placeholder="Search SKU, English or Urdu name..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              style={{
-                backgroundColor: "var(--sbt-input-bg)",
-                color: "var(--sbt-text-main)",
-                border: "1px solid var(--sbt-border)",
-                borderRadius: "var(--sbt-input-radius)",
-              }}
-              className="w-full pl-8 pr-2.5 py-1.5 text-xs outline-none"
-            />
+              className="text-xs hover:underline cursor-pointer"
+            >
+              Close
+            </button>
           </div>
 
-          <SelectInput
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-            options={[
-              { value: "ALL", label: "All Categories" },
-              ...categories.map((c) => ({ value: c, label: c })),
-            ]}
-            className="text-xs"
-          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Select Item (Name / Code)
+              </label>
+              <input
+                type="text"
+                list="inventory-item-search-list"
+                aria-label="Select item to adjust"
+                value={adjustSearch}
+                onChange={(e) => handleAdjustSearchChange(e.target.value)}
+                placeholder="Search item name or code..."
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              />
+              <datalist id="inventory-item-search-list">
+                {matchingAdjustItems.map((it) => (
+                  <option key={it.id} value={`${it.sku} - ${it.name}`}>
+                    {it.sku} - {it.name}
+                  </option>
+                ))}
+              </datalist>
+            </div>
 
-          <SelectInput
-            value={stockFilter}
-            onChange={(e) =>
-              setStockFilter(e.target.value as "ALL" | "LOW" | "OUT")
-            }
-            options={[
-              { value: "ALL", label: "All Stock" },
-              { value: "LOW", label: "Low Stock" },
-              { value: "OUT", label: "Out of Stock" },
-            ]}
-            className="text-xs"
-          />
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Warehouse
+              </label>
+              <select
+                aria-label="Select Warehouse for Adjustment"
+                value={adjustWhId}
+                onChange={(e) => setAdjustWhId(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              >
+                {warehouses.length > 0 ? (
+                  warehouses.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))
+                ) : (
+                  <option value="wh-main">Main Warehouse</option>
+                )}
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Carton (+)
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                value={adjustCartonDelta}
+                onChange={(e) =>
+                  setAdjustCartonDelta(
+                    e.target.value === ""
+                      ? ""
+                      : String(Math.max(0, Number(e.target.value)))
+                  )
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "-" || e.key === "e" || e.key === "E") {
+                    e.preventDefault();
+                  }
+                }}
+                placeholder="Carton Qty (+)"
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1 min-w-0">
+              <label
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-medium"
+              >
+                Sub Unit Qty (+)
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                value={adjustSubUnitDelta}
+                onChange={(e) =>
+                  setAdjustSubUnitDelta(
+                    e.target.value === ""
+                      ? ""
+                      : String(Math.max(0, Number(e.target.value)))
+                  )
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "-" || e.key === "e" || e.key === "E") {
+                    e.preventDefault();
+                  }
+                }}
+                placeholder="Sub Unit Qty (+)"
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              />
+            </div>
+
+            <div className="flex items-end">
+              <button
+                type="button"
+                onClick={handleApplyAdjust}
+                disabled={locked}
+                style={{
+                  backgroundColor: "var(--sbt-primary)",
+                  color: "#ffffff",
+                  borderRadius: "var(--sbt-input-radius)",
+                }}
+                className="h-9 w-full px-4 text-xs font-medium disabled:opacity-40 cursor-pointer transition-colors shrink-0"
+              >
+                <span>Update Stock</span>
+              </button>
+            </div>
+          </div>
         </div>
+      )}
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <SlidersHorizontal
-            style={{ color: "var(--sbt-text-muted)" }}
-            className="h-3.5 w-3.5 shrink-0"
-          />
-          <select
-            aria-label="Select Item for Adjustment"
-            value={adjustItemId}
-            onChange={(e) => setAdjustItemId(e.target.value)}
-            style={{
-              backgroundColor: "var(--sbt-input-bg)",
-              color: "var(--sbt-text-main)",
-              border: "1px solid var(--sbt-border)",
-              borderRadius: "var(--sbt-input-radius)",
-            }}
-            className="px-2 py-1.5 text-xs outline-none max-w-[150px]"
-          >
-            <option value="">Select item to adjust</option>
-            {items.map((it) => (
-              <option key={it.id} value={it.id}>
-                {it.sku} - {it.name}
-              </option>
-            ))}
-          </select>
+      {/* Filter Panel */}
+      {showFilters && (
+        <div style={PANEL_STYLE} className="p-3 space-y-2.5 shrink-0">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold tracking-wide uppercase">
+              Filter Inventory
+            </span>
+            <div className="flex items-center gap-3">
+              {hasActiveFilter && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  style={{ color: "var(--sbt-primary)" }}
+                  className="text-xs inline-flex items-center gap-1 hover:underline cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Reset</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowFilters(false)}
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-xs hover:underline cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
 
-          <select
-            aria-label="Select Warehouse for Adjustment"
-            value={adjustWhId}
-            onChange={(e) => setAdjustWhId(e.target.value)}
-            style={{
-              backgroundColor: "var(--sbt-input-bg)",
-              color: "var(--sbt-text-main)",
-              border: "1px solid var(--sbt-border)",
-              borderRadius: "var(--sbt-input-radius)",
-            }}
-            className="px-2 py-1.5 text-xs outline-none max-w-[135px]"
-          >
-            {warehouses.length > 0 ? (
-              warehouses.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.name}
-                </option>
-              ))
-            ) : (
-              <option value="wh-main">Main WH</option>
-            )}
-          </select>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-center">
+            <div className="relative flex items-center min-w-0">
+              <Search
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="h-3.5 w-3.5 absolute left-3 pointer-events-none"
+              />
+              <input
+                type="text"
+                aria-label="Search Inventory"
+                value={filterSearch}
+                onChange={(e) => setFilterSearch(e.target.value)}
+                placeholder="Search SKU, name, or Urdu..."
+                style={{ ...BOX_STYLE, paddingLeft: "30px" }}
+                className={INPUT_CLASS}
+              />
+            </div>
 
-          <input
-            type="number"
-            value={adjustDelta}
-            onChange={(e) => setAdjustDelta(e.target.value)}
-            placeholder="Qty (+ / -)"
-            style={{
-              backgroundColor: "var(--sbt-input-bg)",
-              color: "var(--sbt-text-main)",
-              border: "1px solid var(--sbt-border)",
-              borderRadius: "var(--sbt-input-radius)",
-            }}
-            className="w-24 px-2 py-1.5 text-xs outline-none"
-          />
+            <div className="min-w-0">
+              <select
+                aria-label="Filter by Category"
+                value={selectedCategory}
+                onChange={(e) => setSelectedCategory(e.target.value)}
+                style={BOX_STYLE}
+                className={INPUT_CLASS}
+              >
+                <option value="ALL">All Categories</option>
+                {categoryOptions.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          <ActionButton
-            variant="secondary"
-            onClick={handleApplyAdjust}
-            disabled={locked}
-            className="px-2.5 py-1.5 text-xs"
-          >
-            <span>Adjust</span>
-          </ActionButton>
-
-          <ActionButton
-            variant="primary"
-            onClick={openCreateForm}
-            disabled={locked}
-            icon={<Plus className="h-3.5 w-3.5" />}
-            className="px-3 py-1.5 text-xs"
-          >
-            <span>Add Item</span>
-          </ActionButton>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  { key: "ALL", label: "All Stock" },
+                  { key: "LOW", label: "Low Stock" },
+                  { key: "OUT", label: "Out of Stock" },
+                ] as const
+              ).map((tab) => {
+                const active = stockFilter === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setStockFilter(tab.key)}
+                    style={{
+                      backgroundColor: active
+                        ? "var(--sbt-primary)"
+                        : "var(--sbt-input-bg)",
+                      color: active ? "#ffffff" : "var(--sbt-text-main)",
+                      border: `1px solid ${
+                        active ? "var(--sbt-primary)" : "var(--sbt-border)"
+                      }`,
+                      borderRadius: "var(--sbt-input-radius)",
+                    }}
+                    className="h-9 px-2 text-xs font-medium cursor-pointer transition-colors truncate"
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Inventory Table Container */}
-      <div
-        style={{
-          backgroundColor: "var(--sbt-card-bg)",
-          border: "1px solid var(--sbt-border)",
-          borderRadius: "var(--sbt-card-radius)",
-        }}
-        className="flex-1 min-h-0 overflow-auto"
-      >
-        <table className="w-full text-left border-collapse text-xs">
+      {/* Inventory Table */}
+      <div style={PANEL_STYLE} className="flex-1 min-h-0 overflow-auto">
+        <table className="w-full text-center border-collapse text-xs select-none">
           <thead
             style={{
               backgroundColor: "var(--sbt-subtle-bg)",
@@ -711,88 +1058,138 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             className="sticky top-0 z-10"
           >
             <tr>
-              <th className="py-2.5 px-3 font-semibold">SKU</th>
-              <th className="py-2.5 px-3 font-semibold">Item Name</th>
-              <th className="py-2.5 px-3 font-semibold">Urdu Name</th>
-              <th className="py-2.5 px-3 font-semibold">Category</th>
-              <th className="py-2.5 px-3 font-semibold text-right">Cost</th>
-              <th className="py-2.5 px-3 font-semibold text-right">Sale</th>
-              <th className="py-2.5 px-3 font-semibold text-right">Stock</th>
-              <th className="py-2.5 px-3 font-semibold text-right">Action</th>
+              <th className="py-2.5 px-2.5 font-semibold text-center">#</th>
+              <th className="py-2.5 px-3 font-semibold text-center">SKU</th>
+              <th className="py-2.5 px-3 font-semibold text-center">
+                Item Name
+              </th>
+              <th className="py-2.5 px-3 font-semibold text-center">
+                Urdu Name
+              </th>
+              <th className="py-2.5 px-3 font-semibold text-center">
+                Category
+              </th>
+              <th className="py-2.5 px-3 font-semibold text-center">Carton</th>
+              <th className="py-2.5 px-3 font-semibold text-center">
+                Sub Unit
+              </th>
+              <th className="py-2.5 px-3 font-semibold text-center">Cost</th>
+              <th className="py-2.5 px-3 font-semibold text-center">Sale</th>
+              <th className="py-2.5 px-3 font-semibold text-center">
+                Total Pcs
+              </th>
             </tr>
           </thead>
           <tbody>
             {filteredItems.length === 0 ? (
               <tr>
                 <td
-                  colSpan={8}
+                  colSpan={10}
                   style={{ color: "var(--sbt-text-muted)" }}
                   className="py-8 text-center text-xs"
                 >
-                  No inventory items found matching your current filter.
+                  No inventory items found.
                 </td>
               </tr>
             ) : (
-              filteredItems.map((item) => {
-                const qty = getItemTotalStock(item, selectedWarehouseId);
-                const isLow = qty > 0 && qty <= (item.reorderLevel || 0);
-                const isOut = qty <= 0;
+              filteredItems.map((item, index) => {
+                const totalPcs = getItemTotalStock(item, selectedWarehouseId);
+                const breakdown = getItemUnitBreakdown(item, totalPcs);
+                const isLow =
+                  totalPcs > 0 && totalPcs <= (item.reorderLevel || 0);
+                const isOut = totalPcs <= 0;
+                const isSelectedForDelete = activeRowId === item.id;
 
                 return (
                   <tr
                     key={item.id}
-                    style={{ borderBottom: "1px solid var(--sbt-border)" }}
-                    className="hover:opacity-95"
+                    onMouseDown={() => startRowPress(item.id)}
+                    onMouseUp={() => endRowPress(item.id)}
+                    onMouseLeave={() => {
+                      if (holdTimerRef.current) {
+                        clearTimeout(holdTimerRef.current);
+                        holdTimerRef.current = null;
+                      }
+                      if (holdingRowId === item.id) {
+                        setHoldingRowId(null);
+                      }
+                    }}
+                    onTouchStart={() => startRowPress(item.id)}
+                    onTouchEnd={() => endRowPress(item.id)}
+                    style={{
+                      borderBottom: "1px solid var(--sbt-border)",
+                      backgroundColor: isSelectedForDelete
+                        ? "rgba(239, 68, 68, 0.08)"
+                        : undefined,
+                    }}
+                    className="hover:opacity-95 cursor-pointer"
                   >
-                    <td className="py-2 px-3 font-mono text-[11px]">
+                    <td
+                      style={{ color: "var(--sbt-text-muted)" }}
+                      className="py-2 px-2.5 font-semibold text-center"
+                    >
+                      {index + 1}
+                    </td>
+                    <td className="py-2 px-3 font-mono text-[11px] text-center">
                       {item.sku}
                     </td>
-                    <td className="py-2 px-3 font-semibold">{item.name}</td>
-                    <td dir="rtl" className="font-urdu py-2 px-3 text-sm">
+                    <td className="py-2 px-3 font-semibold text-center">
+                      {item.name}
+                    </td>
+                    <td
+                      dir="rtl"
+                      className="font-urdu py-2 px-3 text-sm text-center"
+                    >
                       {item.urduName || "—"}
                     </td>
                     <td
                       style={{ color: "var(--sbt-text-muted)" }}
-                      className="py-2 px-3"
+                      className="py-2 px-3 text-center"
                     >
                       {item.category || "General"}
                     </td>
-                    <td className="py-2 px-3 text-right">
+                    <td className="py-2 px-3 text-center font-medium">
+                      {formatCleanNumber(breakdown.masterUnitsInStock)}
+                    </td>
+                    <td className="py-2 px-3 text-center font-medium">
+                      {formatCleanNumber(breakdown.subUnitsInStock)}
+                    </td>
+                    <td className="py-2 px-3 text-center">
                       {(item.costPrice || 0).toLocaleString()}
                     </td>
-                    <td className="py-2 px-3 text-right">
+                    <td className="py-2 px-3 text-center">
                       {(item.salePrice || 0).toLocaleString()}
                     </td>
-                    <td className="py-2 px-3 text-right font-bold">
-                      <span
-                        style={{
-                          color: isOut
-                            ? "var(--sbt-danger)"
-                            : isLow
-                              ? "#f59e0b"
-                              : "#10b981",
-                        }}
-                      >
-                        {qty}
-                      </span>{" "}
-                      <span
-                        style={{ color: "var(--sbt-text-muted)" }}
-                        className="font-normal text-[11px]"
-                      >
-                        {item.unit || "pcs"}
-                      </span>
-                    </td>
-                    <td className="py-2 px-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => openEditForm(item)}
-                        disabled={locked}
-                        style={{ color: "var(--sbt-primary)" }}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline disabled:opacity-40 cursor-pointer"
-                      >
-                        <Pencil className="h-3 w-3" />
-                        <span>Edit</span>
-                      </button>
+                    <td className="py-2 px-3 text-center font-bold">
+                      <div className="inline-flex items-center justify-center gap-2.5">
+                        {isSelectedForDelete && (
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onMouseUp={(e) => e.stopPropagation()}
+                            onTouchStart={(e) => e.stopPropagation()}
+                            onTouchEnd={(e) => e.stopPropagation()}
+                            onClick={() => requestDeleteItem(item)}
+                            disabled={locked}
+                            style={{ color: "var(--sbt-danger)" }}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>Delete</span>
+                          </button>
+                        )}
+                        <span
+                          style={{
+                            color: isOut
+                              ? "var(--sbt-danger)"
+                              : isLow
+                                ? "#f59e0b"
+                                : "#10b981",
+                          }}
+                        >
+                          {totalPcs}
+                        </span>
+                      </div>
                     </td>
                   </tr>
                 );

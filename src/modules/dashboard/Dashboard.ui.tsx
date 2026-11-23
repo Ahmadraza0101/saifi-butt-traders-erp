@@ -64,13 +64,33 @@ const PAYMENT_MODE_LABELS: Record<string, string> = {
   creditAccount: "Credit",
 };
 
+function getItemPricing(item: InventoryItemRecord): {
+  salePrice: number;
+  purchasePrice: number;
+} {
+  const raw = item as unknown as {
+    salePrice?: number;
+    purchasePrice?: number;
+    costPrice?: number;
+  };
+  return {
+    salePrice: Number(raw.salePrice ?? raw.purchasePrice ?? raw.costPrice ?? 0),
+    purchasePrice: Number(
+      raw.purchasePrice ?? raw.costPrice ?? raw.salePrice ?? 0
+    ),
+  };
+}
+
 function parseValidDate(dateInput?: string): Date | null {
   if (!dateInput) return null;
   const d = new Date(dateInput);
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-function isWithinPeriod(dateInput: string | undefined, period: PeriodFilter): boolean {
+function isWithinPeriod(
+  dateInput: string | undefined,
+  period: PeriodFilter
+): boolean {
   if (period === "all") return true;
   const dt = parseValidDate(dateInput);
   if (!dt) return true;
@@ -203,14 +223,14 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
 
     const stockValue = inventoryItems.reduce((sum, item) => {
       const qty = getItemTotalStock(item, selectedWarehouseId);
-      const price = Number(item.salePrice ?? item.purchasePrice ?? 0);
-      return sum + Math.max(0, qty) * Math.max(0, price);
+      const { salePrice } = getItemPricing(item);
+      return sum + Math.max(0, qty) * Math.max(0, salePrice);
     }, 0);
 
     const stockCostValue = inventoryItems.reduce((sum, item) => {
       const qty = getItemTotalStock(item, selectedWarehouseId);
-      const cost = Number(item.purchasePrice ?? item.salePrice ?? 0);
-      return sum + Math.max(0, qty) * Math.max(0, cost);
+      const { purchasePrice } = getItemPricing(item);
+      return sum + Math.max(0, qty) * Math.max(0, purchasePrice);
     }, 0);
 
     const healthySkuCount = Math.max(
@@ -227,7 +247,13 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
     const modeTotals = new Map<string, number>();
     const itemSalesMap = new Map<
       string,
-      { id: string; name: string; urduName?: string; revenue: number; qty: number }
+      {
+        id: string;
+        name: string;
+        urduName?: string;
+        revenue: number;
+        qty: number;
+      }
     >();
 
     for (const inv of scopedInvoices) {
@@ -924,7 +950,9 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
                   <th className="py-1.5 px-3 font-semibold">Invoice #</th>
                   <th className="py-1.5 px-3 font-semibold">Customer</th>
                   <th className="py-1.5 px-3 font-semibold">Mode</th>
-                  <th className="py-1.5 px-3 font-semibold text-right">Total</th>
+                  <th className="py-1.5 px-3 font-semibold text-right">
+                    Total
+                  </th>
                 </tr>
               </thead>
               <tbody>
