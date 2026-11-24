@@ -18,6 +18,7 @@ import {
   Trash2,
   Warehouse,
 } from "lucide-react";
+import { DataTable, type DataTableColumn } from "@/components/ui";
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
 import { ErpSettingsState } from "@/types/erp.types";
 import {
@@ -52,6 +53,12 @@ interface ErpSelectProps {
   placeholder: string;
   ariaLabel: string;
   onChange: (nextValue: string) => void;
+}
+
+interface InventoryTableRow {
+  item: InventoryItemRecord;
+  itemNo: string;
+  index: number;
 }
 
 const BOX_STYLE: React.CSSProperties = {
@@ -303,11 +310,8 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   const [adjustSubUnitDelta, setAdjustSubUnitDelta] = useState("");
 
   const [activeRowId, setActiveRowId] = useState<string | null>(null);
-  const [holdingRowId, setHoldingRowId] = useState<string | null>(null);
   const [pendingDeleteItem, setPendingDeleteItem] =
     useState<InventoryItemRecord | null>(null);
-  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const [feedback, setFeedback] = useState<{
     type: "error" | "success";
@@ -347,14 +351,6 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [adjustDropdownOpen]);
-
-  useEffect(() => {
-    return () => {
-      if (holdTimerRef.current) {
-        clearTimeout(holdTimerRef.current);
-      }
-    };
-  }, []);
 
   useEffect(() => {
     if (!feedback) return;
@@ -409,7 +405,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     [items, filterSearch, selectedCategory, stockFilter, selectedWarehouseId]
   );
 
-  // Preserve each item's table index so Item No (01, 02, 03...) matches table 1-to-1
+  // Preserve each item's index so Item No (01, 02, 03...) matches 1-to-1
   const indexedItems = useMemo(
     () =>
       items.map((item, idx) => ({
@@ -417,6 +413,16 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         itemNo: item.sku || formatItemNumber(idx + 1),
       })),
     [items]
+  );
+
+  const inventoryTableRows: InventoryTableRow[] = useMemo(
+    () =>
+      filteredItems.map((item, index) => ({
+        item,
+        itemNo: item.sku || formatItemNumber(index + 1),
+        index,
+      })),
+    [filteredItems]
   );
 
   const matchingAdjustItems = useMemo(() => {
@@ -632,58 +638,6 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     });
   };
 
-  const clearHoldTimer = () => {
-    if (holdTimerRef.current) {
-      clearTimeout(holdTimerRef.current);
-      holdTimerRef.current = null;
-    }
-  };
-
-  const handleRowPointerDown = (
-    e: React.PointerEvent<HTMLTableRowElement>,
-    itemId: string
-  ) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    clearHoldTimer();
-    pointerStartRef.current = { x: e.clientX, y: e.clientY };
-    setHoldingRowId(itemId);
-    holdTimerRef.current = setTimeout(() => {
-      setActiveRowId(itemId);
-      setHoldingRowId(null);
-      pointerStartRef.current = null;
-    }, 400);
-  };
-
-  const handleRowPointerMove = (e: React.PointerEvent<HTMLTableRowElement>) => {
-    if (!pointerStartRef.current) return;
-    const dx = Math.abs(e.clientX - pointerStartRef.current.x);
-    const dy = Math.abs(e.clientY - pointerStartRef.current.y);
-    if (dx > 8 || dy > 8) {
-      clearHoldTimer();
-      setHoldingRowId(null);
-      pointerStartRef.current = null;
-    }
-  };
-
-  const handleRowPointerUp = (
-    e: React.PointerEvent<HTMLTableRowElement>,
-    itemId: string
-  ) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    clearHoldTimer();
-    pointerStartRef.current = null;
-    if (holdingRowId === itemId) {
-      setHoldingRowId(null);
-      setActiveRowId((prev) => (prev === itemId ? null : itemId));
-    }
-  };
-
-  const handleRowPointerCancel = () => {
-    clearHoldTimer();
-    setHoldingRowId(null);
-    pointerStartRef.current = null;
-  };
-
   const requestDeleteItem = (item: InventoryItemRecord) => {
     if (locked) {
       setFeedback({
@@ -716,6 +670,160 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     });
   };
 
+  const inventoryColumns: DataTableColumn<InventoryTableRow>[] = useMemo(
+    () => [
+      {
+        key: "itemNo",
+        header: "Item No",
+        align: "center",
+        render: ({ itemNo }) => (
+          <span
+            style={{ color: "var(--sbt-text-muted)" }}
+            className="font-mono font-semibold"
+          >
+            {itemNo}
+          </span>
+        ),
+      },
+      {
+        key: "name",
+        header: "Item Name",
+        align: "center",
+        render: ({ item }) => <span className="font-semibold">{item.name}</span>,
+      },
+      {
+        key: "urduName",
+        header: "Urdu Name",
+        align: "center",
+        render: ({ item }) => (
+          <span dir="rtl" className="font-urdu text-sm leading-relaxed">
+            {item.urduName || "—"}
+          </span>
+        ),
+      },
+      {
+        key: "category",
+        header: "Category",
+        align: "center",
+        render: ({ item }) => (
+          <span
+            style={{ color: "var(--sbt-text-muted)" }}
+            className="font-medium"
+          >
+            {item.category || "—"}
+          </span>
+        ),
+      },
+      {
+        key: "carton",
+        header: "Carton",
+        align: "center",
+        render: ({ item }) => {
+          const totalPcs = getItemTotalStock(item, selectedWarehouseId);
+          const breakdown = getItemUnitBreakdown(item, totalPcs);
+          return (
+            <div>
+              <div className="font-semibold">
+                {formatCleanNumber(breakdown.masterUnitsInStock)}
+              </div>
+              {breakdown.masterUnitLabel && (
+                <div
+                  style={{ color: "var(--sbt-text-muted)" }}
+                  className="text-[10px]"
+                >
+                  {breakdown.masterUnitLabel}
+                </div>
+              )}
+            </div>
+          );
+        },
+      },
+      {
+        key: "subUnit",
+        header: "Sub Unit",
+        align: "center",
+        render: ({ item }) => {
+          const totalPcs = getItemTotalStock(item, selectedWarehouseId);
+          const breakdown = getItemUnitBreakdown(item, totalPcs);
+          return (
+            <div>
+              <div className="font-semibold">
+                {formatCleanNumber(breakdown.subUnitsInStock)}
+              </div>
+              {breakdown.subUnitLabel && (
+                <div
+                  style={{ color: "var(--sbt-text-muted)" }}
+                  className="text-[10px]"
+                >
+                  {breakdown.subUnitLabel}
+                </div>
+              )}
+            </div>
+          );
+        },
+      },
+      {
+        key: "cost",
+        header: "Cost",
+        align: "center",
+        render: ({ item }) => (
+          <div>
+            <div>{(item.costPrice || 0).toLocaleString()}</div>
+            <div
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="text-[10px]"
+            >
+              PKR / pc
+            </div>
+          </div>
+        ),
+      },
+      {
+        key: "totalPcs",
+        header: "Total Pcs",
+        align: "center",
+        render: ({ item }) => {
+          const totalPcs = getItemTotalStock(item, selectedWarehouseId);
+          const isLow = totalPcs > 0 && totalPcs <= (item.reorderLevel || 0);
+          const isOut = totalPcs <= 0;
+          const isSelectedForDelete = activeRowId === item.id;
+
+          return (
+            <div className="inline-flex items-center justify-center gap-2 font-bold">
+              {isSelectedForDelete && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    requestDeleteItem(item);
+                  }}
+                  disabled={locked}
+                  style={{ color: "var(--sbt-danger)" }}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span>Delete</span>
+                </button>
+              )}
+              <span
+                style={{
+                  color: isOut
+                    ? "var(--sbt-danger)"
+                    : isLow
+                      ? "var(--sbt-text-main)"
+                      : "var(--sbt-primary)",
+                }}
+              >
+                {totalPcs.toLocaleString()}
+              </span>
+            </div>
+          );
+        },
+      },
+    ],
+    [selectedWarehouseId, activeRowId, locked]
+  );
+
   const activeFilterCount =
     (filterSearch.trim() ? 1 : 0) +
     (selectedCategory !== "ALL" ? 1 : 0) +
@@ -732,7 +840,10 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       {/* Delete Confirmation Pop-up */}
       {pendingDeleteItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div style={PANEL_STYLE} className="w-full max-w-sm p-4 space-y-3 shadow-xl">
+          <div
+            style={PANEL_STYLE}
+            className="w-full max-w-sm p-4 space-y-3 shadow-xl"
+          >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-bold">
                 <Trash2
@@ -1550,171 +1661,20 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         </div>
       )}
 
-      {/* Inventory Table with Zebra Rows & Item No */}
-      <div style={PANEL_STYLE} className="flex-1 min-h-0 overflow-auto">
-        <table className="w-full text-center border-collapse text-xs tabular-nums select-none">
-          <thead
-            style={{
-              backgroundColor: "var(--sbt-subtle-bg)",
-              borderBottom: "1px solid var(--sbt-border)",
-              color: "var(--sbt-text-muted)",
-            }}
-            className="sticky top-0 z-10"
-          >
-            <tr>
-              <th className="py-2.5 px-3 font-semibold text-center">
-                Item No
-              </th>
-              <th className="py-2.5 px-3 font-semibold text-center">
-                Item Name
-              </th>
-              <th className="py-2.5 px-3 font-semibold text-center">
-                Urdu Name
-              </th>
-              <th className="py-2.5 px-3 font-semibold text-center">
-                Category
-              </th>
-              <th className="py-2.5 px-3 font-semibold text-center">Carton</th>
-              <th className="py-2.5 px-3 font-semibold text-center">
-                Sub Unit
-              </th>
-              <th className="py-2.5 px-3 font-semibold text-center">Cost</th>
-              <th className="py-2.5 px-3 font-semibold text-center">
-                Total Pcs
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredItems.length === 0 ? (
-              <tr>
-                <td
-                  colSpan={8}
-                  style={{ color: "var(--sbt-text-muted)" }}
-                  className="py-8 text-center text-xs"
-                >
-                  No inventory items found.
-                </td>
-              </tr>
-            ) : (
-              filteredItems.map((item, index) => {
-                const itemNo = item.sku || formatItemNumber(index + 1);
-                const totalPcs = getItemTotalStock(item, selectedWarehouseId);
-                const breakdown = getItemUnitBreakdown(item, totalPcs);
-                const isLow =
-                  totalPcs > 0 && totalPcs <= (item.reorderLevel || 0);
-                const isOut = totalPcs <= 0;
-                const isSelectedForDelete = activeRowId === item.id;
-                const isZebraEven = index % 2 === 1;
-
-                return (
-                  <tr
-                    key={item.id}
-                    onPointerDown={(e) => handleRowPointerDown(e, item.id)}
-                    onPointerMove={handleRowPointerMove}
-                    onPointerUp={(e) => handleRowPointerUp(e, item.id)}
-                    onPointerCancel={handleRowPointerCancel}
-                    onPointerLeave={handleRowPointerCancel}
-                    style={{
-                      borderBottom: "1px solid var(--sbt-border)",
-                      backgroundColor: isSelectedForDelete
-                        ? "var(--sbt-subtle-bg)"
-                        : isZebraEven
-                          ? "var(--sbt-subtle-bg)"
-                          : "transparent",
-                    }}
-                    className="cursor-pointer transition-colors"
-                  >
-                    <td
-                      style={{ color: "var(--sbt-text-muted)" }}
-                      className="py-2 px-3 font-mono font-semibold text-center"
-                    >
-                      {itemNo}
-                    </td>
-                    <td className="py-2 px-3 font-semibold text-center">
-                      {item.name}
-                    </td>
-                    <td
-                      dir="rtl"
-                      className="font-urdu py-2.5 px-3 text-sm leading-relaxed text-center"
-                    >
-                      {item.urduName || "—"}
-                    </td>
-                    <td
-                      style={{ color: "var(--sbt-text-muted)" }}
-                      className="py-2 px-3 text-center font-medium"
-                    >
-                      {item.category || "—"}
-                    </td>
-                    <td className="py-2 px-3 text-center">
-                      <div className="font-semibold">
-                        {formatCleanNumber(breakdown.masterUnitsInStock)}
-                      </div>
-                      {breakdown.masterUnitLabel && (
-                        <div
-                          style={{ color: "var(--sbt-text-muted)" }}
-                          className="text-[10px]"
-                        >
-                          {breakdown.masterUnitLabel}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2 px-3 text-center">
-                      <div className="font-semibold">
-                        {formatCleanNumber(breakdown.subUnitsInStock)}
-                      </div>
-                      {breakdown.subUnitLabel && (
-                        <div
-                          style={{ color: "var(--sbt-text-muted)" }}
-                          className="text-[10px]"
-                        >
-                          {breakdown.subUnitLabel}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2 px-3 text-center font-medium">
-                      <div>{(item.costPrice || 0).toLocaleString()}</div>
-                      <div
-                        style={{ color: "var(--sbt-text-muted)" }}
-                        className="text-[10px]"
-                      >
-                        PKR / pc
-                      </div>
-                    </td>
-                    <td className="py-2 px-3 text-center font-bold">
-                      <div className="inline-flex items-center justify-center gap-2">
-                        {isSelectedForDelete && (
-                          <button
-                            type="button"
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onPointerUp={(e) => e.stopPropagation()}
-                            onClick={() => requestDeleteItem(item)}
-                            disabled={locked}
-                            style={{ color: "var(--sbt-danger)" }}
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                            <span>Delete</span>
-                          </button>
-                        )}
-                        <span
-                          style={{
-                            color: isOut
-                              ? "var(--sbt-danger)"
-                              : isLow
-                                ? "var(--sbt-text-main)"
-                                : "var(--sbt-primary)",
-                          }}
-                        >
-                          {totalPcs.toLocaleString()}
-                        </span>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
+      {/* Inventory Table Powered by DataTable */}
+      <div className="flex-1 min-h-0 flex flex-col">
+        <DataTable
+          columns={inventoryColumns}
+          data={inventoryTableRows}
+          getRowKey={(row) => row.item.id}
+          selectedRowKey={activeRowId}
+          onRowClick={({ item }) =>
+            setActiveRowId((prev) => (prev === item.id ? null : item.id))
+          }
+          zebra
+          maxHeightClass="h-full"
+          emptyMessage="No inventory items found."
+        />
       </div>
     </div>
   );

@@ -7,7 +7,11 @@ export {
   TextAreaInput,
   CheckboxField,
 } from "./FormField";
-export { DataTable, type DataTableColumn } from "./DataTable";
+export {
+  DataTable,
+  type DataTableColumn,
+  type DataTableProps,
+} from "./DataTable";
 export { StatCard } from "./StatCard";
 export { StatusBadge, type BadgeTone } from "./StatusBadge";
 export { FilterTabs, type FilterTabOption } from "./FilterTabs";
