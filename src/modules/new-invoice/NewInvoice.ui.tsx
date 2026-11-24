@@ -86,6 +86,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   const [selectedCatalogId, setSelectedCatalogId] = useState<string>("");
   const [itemSearchQuery, setItemSearchQuery] = useState<string>("");
   const [isItemDropdownOpen, setIsItemDropdownOpen] = useState<boolean>(false);
+  const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
   const itemPickerRef = useRef<HTMLDivElement | null>(null);
 
   const [selectedSellingMode, setSelectedSellingMode] =
@@ -144,6 +145,10 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   );
 
   useEffect(() => {
+    if (!isItemDropdownOpen) {
+      setHoveredItemId(null);
+      return;
+    }
     const handleOutsideClick = (event: MouseEvent) => {
       if (
         itemPickerRef.current &&
@@ -152,9 +157,18 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         setIsItemDropdownOpen(false);
       }
     };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setIsItemDropdownOpen(false);
+      }
+    };
     document.addEventListener("mousedown", handleOutsideClick);
-    return () => document.removeEventListener("mousedown", handleOutsideClick);
-  }, []);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideClick);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isItemDropdownOpen]);
 
   const selectedItem = useMemo(
     () => catalog.find((c) => c.id === selectedCatalogId) ?? null,
@@ -675,12 +689,14 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
 
               {isItemDropdownOpen && !locked && (
                 <div
+                  role="listbox"
+                  aria-label="Matching invoice items"
                   style={{
                     backgroundColor: "var(--sbt-card-bg)",
                     border: "1px solid var(--sbt-border)",
                     borderRadius: "var(--sbt-input-radius)",
                   }}
-                  className="absolute top-full left-0 right-0 mt-1 max-h-48 overflow-auto z-30 shadow-2xl"
+                  className="absolute top-full left-0 right-0 mt-1 max-h-48 overflow-auto z-30 p-1 space-y-0.5 shadow-2xl"
                 >
                   {filteredCatalog.length === 0 ? (
                     <div
@@ -692,22 +708,41 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                   ) : (
                     filteredCatalog.map((item) => {
                       const isSelected = item.id === selectedCatalogId;
+                      const isHovered = hoveredItemId === item.id;
+
                       return (
                         <button
                           key={item.id}
                           type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onMouseEnter={() => setHoveredItemId(item.id)}
+                          onMouseLeave={() => setHoveredItemId(null)}
                           onClick={() => handleSelectCatalogItem(item)}
                           style={{
-                            borderBottom: "1px solid var(--sbt-border)",
                             backgroundColor: isSelected
-                              ? "rgba(56, 189, 248, 0.14)"
-                              : "transparent",
+                              ? "var(--sbt-primary)"
+                              : isHovered
+                                ? "var(--sbt-subtle-bg)"
+                                : "transparent",
+                            color: isSelected
+                              ? "var(--sbt-primary-text, #ffffff)"
+                              : "var(--sbt-text-main)",
+                            border:
+                              !isSelected && isHovered
+                                ? "1px solid var(--sbt-primary)"
+                                : "1px solid transparent",
+                            borderRadius: "var(--sbt-input-radius)",
                           }}
-                          className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left text-xs hover:bg-white/[0.04] cursor-pointer"
+                          className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left text-xs cursor-pointer transition-colors"
                         >
                           <div className="flex items-center gap-2 min-w-0">
                             <span
-                              style={{ color: "var(--sbt-primary)" }}
+                              style={{
+                                color: isSelected
+                                  ? "var(--sbt-primary-text, #ffffff)"
+                                  : "var(--sbt-primary)",
+                              }}
                               className="font-mono text-[10px] font-semibold shrink-0"
                             >
                               {item.sku}
@@ -719,7 +754,11 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                           {item.urduName && (
                             <span
                               dir="rtl"
-                              style={{ color: "var(--sbt-text-muted)" }}
+                              style={{
+                                color: isSelected
+                                  ? "var(--sbt-primary-text, #ffffff)"
+                                  : "var(--sbt-text-muted)",
+                              }}
                               className="font-urdu text-xs shrink-0"
                             >
                               {item.urduName}

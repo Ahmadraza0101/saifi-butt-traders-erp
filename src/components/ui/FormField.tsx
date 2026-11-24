@@ -1,6 +1,7 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown } from "lucide-react";
 
 interface FieldWrapperProps {
   label?: string;
@@ -59,40 +60,171 @@ export const TextInput: React.FC<TextInputProps> = ({
   );
 };
 
-interface SelectInputProps
-  extends React.SelectHTMLAttributes<HTMLSelectElement> {
+export interface SelectOptionItem {
+  value: string;
+  label: string;
+}
+
+interface SelectInputProps {
   label?: string;
   compactLabel?: boolean;
-  options: { value: string; label: string }[];
+  value?: string;
+  defaultValue?: string;
+  placeholder?: string;
+  disabled?: boolean;
+  options: SelectOptionItem[];
+  className?: string;
+  style?: React.CSSProperties;
+  "aria-label"?: string;
+  onChange?: (
+    e: React.ChangeEvent<HTMLSelectElement> | { target: { value: string } }
+  ) => void;
 }
 
 export const SelectInput: React.FC<SelectInputProps> = ({
   label,
   compactLabel = false,
+  value,
+  defaultValue,
+  placeholder = "Select...",
+  disabled = false,
   options,
   className = "",
   style,
-  ...rest
+  "aria-label": ariaLabel,
+  onChange,
 }) => {
+  const [open, setOpen] = useState(false);
+  const [internalValue, setInternalValue] = useState<string>(
+    defaultValue ?? ""
+  );
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const currentValue = value !== undefined ? value : internalValue;
+
+  const selectedOption = useMemo(
+    () => options.find((opt) => opt.value === currentValue) || null,
+    [options, currentValue]
+  );
+
+  useEffect(() => {
+    if (!open) return;
+
+    const handlePointerOutside = (e: MouseEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(e.target as Node)
+      ) {
+        setOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handlePointerOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  const handleSelect = (nextVal: string) => {
+    if (value === undefined) {
+      setInternalValue(nextVal);
+    }
+    onChange?.({ target: { value: nextVal } });
+    setOpen(false);
+  };
+
   return (
     <FieldWrapper label={label} compactLabel={compactLabel}>
-      <select
-        style={{
-          backgroundColor: "var(--sbt-input-bg)",
-          borderColor: "var(--sbt-border)",
-          color: "var(--sbt-text-main)",
-          borderRadius: "var(--sbt-input-radius)",
-          ...style,
-        }}
-        className={`w-full border px-3 py-2 text-xs focus:outline-none ${className}`}
-        {...rest}
-      >
-        {options.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
-      </select>
+      <div ref={containerRef} className="relative w-full min-w-0">
+        <button
+          type="button"
+          disabled={disabled}
+          aria-label={ariaLabel || label || placeholder}
+          aria-expanded={open}
+          onClick={() => {
+            if (!disabled) setOpen((prev) => !prev);
+          }}
+          style={{
+            backgroundColor: "var(--sbt-input-bg)",
+            borderColor: open ? "var(--sbt-primary)" : "var(--sbt-border)",
+            color: selectedOption
+              ? "var(--sbt-text-main)"
+              : "var(--sbt-text-muted)",
+            borderRadius: "var(--sbt-input-radius)",
+            ...style,
+          }}
+          className={`w-full border px-3 py-2 text-xs flex items-center justify-between gap-2 transition-colors focus:outline-none disabled:opacity-50 ${
+            disabled ? "cursor-not-allowed" : "cursor-pointer"
+          } ${className}`}
+        >
+          <span className="truncate font-medium">
+            {selectedOption ? selectedOption.label : placeholder}
+          </span>
+          <ChevronDown
+            style={{ color: "var(--sbt-text-muted)" }}
+            className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
+              open ? "rotate-180" : ""
+            }`}
+          />
+        </button>
+
+        {open && !disabled && (
+          <div
+            role="listbox"
+            aria-label={ariaLabel || label || placeholder}
+            style={{
+              backgroundColor: "var(--sbt-card-bg)",
+              borderColor: "var(--sbt-border)",
+              borderRadius: "var(--sbt-input-radius)",
+              boxShadow: "0 10px 25px rgba(0, 0, 0, 0.28)",
+            }}
+            className="absolute left-0 right-0 top-[calc(100%+4px)] z-40 max-h-48 overflow-y-auto border p-1 space-y-0.5"
+          >
+            {options.length === 0 ? (
+              <div
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="px-3 py-2 text-xs text-center"
+              >
+                No options available
+              </div>
+            ) : (
+              options.map((opt) => {
+                const isSelected = opt.value === currentValue;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    onClick={() => handleSelect(opt.value)}
+                    style={{
+                      backgroundColor: isSelected
+                        ? "var(--sbt-primary)"
+                        : "transparent",
+                      color: isSelected
+                        ? "var(--sbt-primary-text, #ffffff)"
+                        : "var(--sbt-text-main)",
+                      borderRadius: "var(--sbt-input-radius)",
+                    }}
+                    className="w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:opacity-90"
+                  >
+                    <span className="truncate font-medium">{opt.label}</span>
+                    {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
     </FieldWrapper>
   );
 };

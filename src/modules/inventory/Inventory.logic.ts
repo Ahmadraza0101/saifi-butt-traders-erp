@@ -10,12 +10,12 @@ export interface InventoryItemRecord {
   urduName?: string;
   category?: string;
   unit?: string;
-  packType?: string; // e.g., "Jar", "Box", "Pouch", "Dozen", "Carton"
-  packSize?: number; // e.g., 48 for Jar, 12 for Box/Pouch/Dozen
+  packType?: string; // e.g., "Jar", "Box", "Dozen", "Pouch", "Carton"
+  packSize?: number; // e.g., subUnitQty * innerQty
   masterUnit?: string; // e.g., "Carton", "Sack"
-  subUnit?: string; // e.g., "Box", "Jar", "Sack"
-  subUnitQty?: number; // how many sub units make 1 master unit (e.g., 200)
-  innerQty?: number; // how many base pcs make 1 sub unit (e.g., 12)
+  subUnit?: string; // e.g., "Box", "Dozen", "Jar", "Sack"
+  subUnitQty?: number; // how many sub units make 1 master unit
+  innerQty?: number; // how many base pcs make 1 sub unit
   costPrice: number; // cost per single base unit (pcs)
   salePrice: number; // sale price per single base unit (pcs)
   reorderLevel: number;
@@ -63,68 +63,28 @@ export interface InventoryActionResult {
   addedPieces?: number;
 }
 
+export function formatItemNumber(index: number): string {
+  const safeNum = Math.max(1, Math.floor(Number(index) || 1));
+  return String(safeNum).padStart(2, "0");
+}
+
 export function formatCleanNumber(value: number): string {
   if (!Number.isFinite(value)) return "0";
   const rounded = Math.round(value * 1000) / 1000;
   return String(rounded);
 }
 
-export function inferPackTypeFromText(
-  packType?: string,
-  unit?: string
-): string {
-  const explicit = (packType ?? "").trim();
-  if (explicit) return explicit;
-
-  const u = (unit ?? "").trim().toLowerCase();
-  if (u.includes("jar")) return "Jar";
-  if (u.includes("pouch")) return "Pouch";
-  if (u.includes("box")) return "Box";
-  if (u.includes("dozen")) return "Dozen";
-  if (u.includes("carton") || u.includes("ctn")) return "Carton";
-  if (u.includes("pack")) return "Pack";
-  return "Pack";
-}
-
 export function getPackSizeForItem(item: Partial<InventoryItemRecord>): number {
-  const raw = item as unknown as {
-    packSize?: unknown;
-    unitsPerPack?: unknown;
-    pcsPerPack?: unknown;
-    itemsPerJar?: unknown;
-    itemsPerBox?: unknown;
-    itemsPerPouch?: unknown;
-    itemsPerCarton?: unknown;
-    subUnitQty?: unknown;
-    innerQty?: unknown;
-    unit?: unknown;
-  };
-
-  const subQty = Number(raw.subUnitQty ?? 0);
-  const inner = Number(raw.innerQty ?? 0);
+  const subQty = Number(item.subUnitQty ?? 0);
+  const inner = Number(item.innerQty ?? 0);
   if (Number.isFinite(subQty) && subQty > 0 && Number.isFinite(inner) && inner > 0) {
     return Math.round(subQty * inner);
   }
-
-  const candidate = Number(
-    raw.packSize ??
-      raw.unitsPerPack ??
-      raw.pcsPerPack ??
-      raw.itemsPerJar ??
-      raw.itemsPerBox ??
-      raw.itemsPerPouch ??
-      raw.itemsPerCarton ??
-      0
-  );
-
-  if (Number.isFinite(candidate) && candidate > 1) {
-    return Math.round(candidate);
+  const directPackSize = Number(item.packSize ?? 0);
+  if (Number.isFinite(directPackSize) && directPackSize > 0) {
+    return Math.round(directPackSize);
   }
-
-  const unitLower = String(raw.unit ?? item.unit ?? "").trim().toLowerCase();
-  if (unitLower.includes("dozen")) return 12;
-
-  return 1;
+  return 0;
 }
 
 export function getItemUnitBreakdown(
@@ -132,32 +92,25 @@ export function getItemUnitBreakdown(
   totalPcs: number
 ): InventoryUnitBreakdown {
   const safePcs = Number.isFinite(Number(totalPcs)) ? Number(totalPcs) : 0;
-  const masterUnitLabel = (item.masterUnit ?? "Carton").trim() || "Carton";
-  const subUnitLabel =
-    (item.subUnit ?? item.packType ?? "Box").trim() || "Box";
-
-  const fallbackPack = getPackSizeForItem(item);
+  const masterUnitLabel = (item.masterUnit ?? "").trim();
+  const subUnitLabel = (item.subUnit ?? item.packType ?? "").trim();
 
   const subUnitQtyPerMaster =
     typeof item.subUnitQty === "number" &&
     Number.isFinite(item.subUnitQty) &&
     item.subUnitQty > 0
       ? item.subUnitQty
-      : fallbackPack > 1
-        ? fallbackPack
-        : 1;
+      : 0;
 
   const innerPcsPerSubUnit =
     typeof item.innerQty === "number" &&
     Number.isFinite(item.innerQty) &&
     item.innerQty > 0
       ? item.innerQty
-      : fallbackPack > 1
-        ? fallbackPack
-        : 1;
+      : 0;
 
   const subUnitsInStock =
-    innerPcsPerSubUnit > 0 ? safePcs / innerPcsPerSubUnit : safePcs;
+    innerPcsPerSubUnit > 0 ? safePcs / innerPcsPerSubUnit : 0;
 
   const masterUnitsInStock =
     subUnitQtyPerMaster > 0 ? subUnitsInStock / subUnitQtyPerMaster : 0;
@@ -172,9 +125,6 @@ export function getItemUnitBreakdown(
   };
 }
 
-/**
- * Converts a quantity between two unit multipliers (e.g. from pack=48 to pcs=1, or pcs=1 to pack=48).
- */
 export function convertBetweenUnits(
   qty: number,
   fromMultiplier = 1,
@@ -187,10 +137,6 @@ export function convertBetweenUnits(
   return Number(((safeQty * safeFrom) / safeTo).toFixed(4));
 }
 
-/**
- * Calculates unit selling/cost price from single-piece base rate.
- * Example: single piece rate = 80, multiplier = 1 -> 80; multiplier = 48 -> 3840.
- */
 export function getUnitRateFromBaseRate(
   basePieceRate: number,
   multiplier = 1
@@ -200,19 +146,16 @@ export function getUnitRateFromBaseRate(
   return Number((safeRate * safeMult).toFixed(2));
 }
 
-/**
- * Formats stock breakdown like "2 Jar (96 pcs)" or "1 Box + 4 pcs" when packSize > 1.
- */
 export function formatStockWithPackBreakdown(
   totalPieces: number,
   item: Pick<InventoryItemRecord, "unit" | "packType" | "packSize">
 ): string {
   const safePieces = Number(totalPieces) || 0;
-  const baseUnit = (item.unit || "pcs").trim() || "pcs";
+  const baseUnit = (item.unit || "pcs").trim();
   const packSize = getPackSizeForItem(item);
-  const packLabel = inferPackTypeFromText(item.packType, item.unit);
+  const packLabel = (item.packType || "").trim();
 
-  if (packSize <= 1) {
+  if (packSize <= 1 || !packLabel) {
     return `${safePieces} ${baseUnit}`;
   }
 
@@ -254,43 +197,28 @@ export function getItemsFromSettings(
       );
     }
 
-    const unit = String(rec.unit ?? "pcs").trim() || "pcs";
     const subUnitQty =
       Number.isFinite(Number(rec.subUnitQty)) && Number(rec.subUnitQty) > 0
         ? Number(rec.subUnitQty)
-        : undefined;
+        : 0;
     const innerQty =
       Number.isFinite(Number(rec.innerQty)) && Number(rec.innerQty) > 0
         ? Number(rec.innerQty)
-        : undefined;
-
-    const packSize = getPackSizeForItem({
-      unit,
-      packSize: Number(rec.packSize ?? 0),
-      subUnitQty,
-      innerQty,
-    });
-    const packType = inferPackTypeFromText(
-      rec.packType !== undefined ? String(rec.packType) : undefined,
-      unit
-    );
-    const masterUnit =
-      String(rec.masterUnit ?? "Carton").trim() || "Carton";
-    const subUnit = String(rec.subUnit ?? packType).trim() || packType;
+        : 0;
 
     return {
       id: String(rec.id ?? `itm-${idx + 1}`),
-      sku: String(rec.sku ?? `SKU-${100 + idx}`).trim(),
-      name: String(rec.name ?? "Unnamed Item").trim(),
+      sku: String(rec.sku ?? formatItemNumber(idx + 1)).trim(),
+      name: String(rec.name ?? "").trim(),
       urduName: String(rec.urduName ?? "").trim(),
-      category: String(rec.category ?? "General").trim(),
-      unit,
-      packType,
-      packSize,
-      masterUnit,
-      subUnit,
-      subUnitQty: subUnitQty ?? (packSize > 1 ? packSize : 1),
-      innerQty: innerQty ?? (packSize > 1 ? packSize : 1),
+      category: String(rec.category ?? "").trim(),
+      unit: String(rec.unit ?? "pcs").trim() || "pcs",
+      packType: String(rec.packType ?? "").trim(),
+      packSize: Number(rec.packSize ?? 0) || subUnitQty * innerQty,
+      masterUnit: String(rec.masterUnit ?? "").trim(),
+      subUnit: String(rec.subUnit ?? "").trim(),
+      subUnitQty,
+      innerQty,
       costPrice: Number.isFinite(Number(rec.costPrice))
         ? Number(rec.costPrice)
         : 0,
@@ -367,7 +295,7 @@ export function filterInventoryItems(
 
   return items.filter((item) => {
     if (item.isActive === false) return false;
-    if (category !== "ALL" && (item.category || "General") !== category) {
+    if (category !== "ALL" && (item.category || "") !== category) {
       return false;
     }
 
@@ -419,7 +347,7 @@ export function adjustItemStock(
 
   const target = items[idx];
   const multiplier =
-    payload.unitMode === "pack" ? getPackSizeForItem(target) : 1;
+    payload.unitMode === "pack" ? Math.max(1, getPackSizeForItem(target)) : 1;
   const effectiveDelta = Number((rawDelta * multiplier).toFixed(4));
 
   const currentWhQty = Number(target.warehouseStock?.[payload.warehouseId] ?? 0);
@@ -450,9 +378,6 @@ export function adjustItemStock(
   return { ok: true, nextItems, addedPieces: effectiveDelta };
 }
 
-/**
- * Adds stock using Carton Qty (+) and/or Sub Unit Qty (+), converting both to base pieces.
- */
 export function adjustItemStockWithUnits(
   settings: ErpSettingsState,
   items: InventoryItemRecord[],
@@ -474,6 +399,19 @@ export function adjustItemStockWithUnits(
   }
 
   const breakdown = getItemUnitBreakdown(target, 0);
+  if (breakdown.innerPcsPerSubUnit <= 0) {
+    return {
+      ok: false,
+      error: "Item Inner Qty is not configured.",
+    };
+  }
+  if (cartons > 0 && breakdown.subUnitQtyPerMaster <= 0) {
+    return {
+      ok: false,
+      error: "Item Sub Unit Qty is not configured.",
+    };
+  }
+
   const pcsFromCartons =
     cartons * breakdown.subUnitQtyPerMaster * breakdown.innerPcsPerSubUnit;
   const pcsFromSubUnits = subUnits * breakdown.innerPcsPerSubUnit;
@@ -493,20 +431,20 @@ export function upsertInventoryItem(
   items: InventoryItemRecord[],
   input: {
     id?: string;
-    sku: string;
+    sku?: string;
     name: string;
     urduName?: string;
-    category: string;
-    unit: string;
+    category?: string;
+    unit?: string;
     packType?: string;
     packSize?: number;
     masterUnit?: string;
     subUnit?: string;
     subUnitQty?: number;
     innerQty?: number;
-    costPrice: number;
-    salePrice: number;
-    reorderLevel: number;
+    costPrice?: number;
+    salePrice?: number;
+    reorderLevel?: number;
     warehouseId?: string;
     initialQty?: number;
     initialQtyUnitMode?: InventoryStockUnitMode;
@@ -521,12 +459,35 @@ export function upsertInventoryItem(
     };
   }
 
-  const sku = (input.sku ?? "").trim();
   const name = (input.name ?? "").trim();
   const urduName = (input.urduName ?? "").trim();
+  const category = (input.category ?? "").trim();
+  const masterUnit = (input.masterUnit ?? "").trim();
+  const subUnit = (input.subUnit ?? "").trim();
+  const subUnitQty = Number(input.subUnitQty ?? 0);
+  const innerQty = Number(input.innerQty ?? 0);
+  const costPrice = Number(input.costPrice ?? 0);
 
-  if (!sku) return { ok: false, error: "Item SKU / Code is required." };
-  if (!name) return { ok: false, error: "English item name is required." };
+  if (!name) return { ok: false, error: "Item Name is required." };
+  if (!urduName) return { ok: false, error: "Urdu Name is required." };
+  if (!category) return { ok: false, error: "Category is required." };
+  if (!masterUnit) return { ok: false, error: "Master Unit is required." };
+  if (!subUnit) return { ok: false, error: "Sub Unit is required." };
+  if (!Number.isFinite(subUnitQty) || subUnitQty <= 0) {
+    return { ok: false, error: "Sub Unit Qty must be greater than 0." };
+  }
+  if (!Number.isFinite(innerQty) || innerQty <= 0) {
+    return { ok: false, error: "Inner Qty must be greater than 0." };
+  }
+  if (!Number.isFinite(costPrice) || costPrice <= 0) {
+    return { ok: false, error: "Cost / Purchase must be greater than 0." };
+  }
+
+  const existingItem = input.id
+    ? items.find((i) => i.id === input.id)
+    : undefined;
+  const nextSerialNo = formatItemNumber(items.length + 1);
+  const sku = (input.sku ?? existingItem?.sku ?? nextSerialNo).trim();
 
   const duplicateSku = items.some(
     (i) =>
@@ -534,43 +495,15 @@ export function upsertInventoryItem(
       i.sku.toLowerCase() === sku.toLowerCase() &&
       i.id !== input.id
   );
-  if (duplicateSku) {
-    return { ok: false, error: `SKU "${sku}" already exists.` };
+  if (duplicateSku && input.sku) {
+    return { ok: false, error: `Item number "${sku}" already exists.` };
   }
 
   const unit = (input.unit ?? "pcs").trim() || "pcs";
-  const parsedSubQty = Math.max(0, Number(input.subUnitQty ?? 0) || 0);
-  const parsedInnerQty = Math.max(0, Number(input.innerQty ?? 0) || 0);
-
-  const effectiveSubUnitQty =
-    parsedSubQty > 0
-      ? parsedSubQty
-      : input.packSize && input.packSize > 1
-        ? input.packSize
-        : 1;
-  const effectiveInnerQty =
-    parsedInnerQty > 0
-      ? parsedInnerQty
-      : input.packSize && input.packSize > 1
-        ? input.packSize
-        : 1;
-
-  const packSize = getPackSizeForItem({
-    unit,
-    packSize:
-      input.packSize && input.packSize > 1
-        ? input.packSize
-        : effectiveSubUnitQty * effectiveInnerQty,
-    subUnitQty: effectiveSubUnitQty,
-    innerQty: effectiveInnerQty,
-  });
-  const packType = inferPackTypeFromText(input.packType ?? input.subUnit, unit);
-  const masterUnit = (input.masterUnit ?? "Carton").trim() || "Carton";
-  const subUnit = (input.subUnit ?? packType).trim() || packType;
-
-  const costPrice = Math.max(0, Number(input.costPrice) || 0);
-  const salePrice = Math.max(0, Number(input.salePrice) || 0);
-  const reorderLevel = Math.max(0, Number(input.reorderLevel) || 0);
+  const packType = (input.packType ?? subUnit).trim();
+  const packSize = Math.round(subUnitQty * innerQty);
+  const salePrice = Math.max(0, Number(input.salePrice ?? 0) || 0);
+  const reorderLevel = Math.max(0, Number(input.reorderLevel ?? 5) || 0);
 
   if (input.id) {
     const idx = items.findIndex((i) => i.id === input.id);
@@ -579,17 +512,17 @@ export function upsertInventoryItem(
     const nextItems = [...items];
     nextItems[idx] = {
       ...items[idx],
-      sku,
+      sku: items[idx].sku || sku,
       name,
       urduName,
-      category: (input.category ?? "General").trim() || "General",
+      category,
       unit,
       packType,
       packSize,
       masterUnit,
       subUnit,
-      subUnitQty: effectiveSubUnitQty,
-      innerQty: effectiveInnerQty,
+      subUnitQty,
+      innerQty,
       costPrice,
       salePrice,
       reorderLevel,
@@ -599,7 +532,8 @@ export function upsertInventoryItem(
 
   const warehouseStock: Record<string, number> = {};
   const rawInitQty = Math.max(0, Number(input.initialQty) || 0);
-  const initMultiplier = input.initialQtyUnitMode === "pack" ? packSize : 1;
+  const initMultiplier =
+    input.initialQtyUnitMode === "pack" ? Math.max(1, packSize) : 1;
   const initQty = Number((rawInitQty * initMultiplier).toFixed(4));
 
   if (input.warehouseId && initQty > 0) {
@@ -611,14 +545,14 @@ export function upsertInventoryItem(
     sku,
     name,
     urduName,
-    category: (input.category ?? "General").trim() || "General",
+    category,
     unit,
     packType,
     packSize,
     masterUnit,
     subUnit,
-    subUnitQty: effectiveSubUnitQty,
-    innerQty: effectiveInnerQty,
+    subUnitQty,
+    innerQty,
     costPrice,
     salePrice,
     reorderLevel,

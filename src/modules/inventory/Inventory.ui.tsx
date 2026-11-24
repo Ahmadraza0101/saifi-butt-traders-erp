@@ -3,11 +3,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  Boxes,
+  Check,
   CheckCircle2,
+  ChevronDown,
   Coins,
   Filter,
+  Layers,
   Lock,
-  PackagePlus,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -22,6 +25,7 @@ import {
   calculateInventorySummary,
   filterInventoryItems,
   formatCleanNumber,
+  formatItemNumber,
   getItemsFromSettings,
   getItemTotalStock,
   getItemUnitBreakdown,
@@ -37,6 +41,19 @@ interface InventoryUiProps {
   onItemsChange?: (nextItems: InventoryItemRecord[]) => void;
 }
 
+interface ErpSelectOption {
+  value: string;
+  label: string;
+}
+
+interface ErpSelectProps {
+  value: string;
+  options: ErpSelectOption[];
+  placeholder: string;
+  ariaLabel: string;
+  onChange: (nextValue: string) => void;
+}
+
 const BOX_STYLE: React.CSSProperties = {
   backgroundColor: "var(--sbt-input-bg)",
   color: "var(--sbt-text-main)",
@@ -48,11 +65,10 @@ const BOX_STYLE: React.CSSProperties = {
   lineHeight: "34px",
   width: "100%",
   boxSizing: "border-box",
-  overflow: "hidden",
 };
 
 const INPUT_CLASS =
-  "px-3 text-xs outline-none transition-colors focus:border-sky-500/70 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none";
+  "px-3 text-xs tabular-nums outline-none transition-colors focus:border-[var(--sbt-primary)] [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none";
 
 const PANEL_STYLE: React.CSSProperties = {
   backgroundColor: "var(--sbt-card-bg)",
@@ -63,11 +79,159 @@ const PANEL_STYLE: React.CSSProperties = {
 function getToggleButtonStyle(active: boolean): React.CSSProperties {
   return {
     backgroundColor: active ? "var(--sbt-primary)" : "var(--sbt-card-bg)",
-    color: active ? "#ffffff" : "var(--sbt-text-main)",
+    color: active ? "var(--sbt-primary-text, #ffffff)" : "var(--sbt-text-main)",
     border: `1px solid ${active ? "var(--sbt-primary)" : "var(--sbt-border)"}`,
     borderRadius: "var(--sbt-input-radius)",
   };
 }
+
+const ErpSelect: React.FC<ErpSelectProps> = ({
+  value,
+  options,
+  placeholder,
+  ariaLabel,
+  onChange,
+}) => {
+  const [open, setOpen] = useState(false);
+  const [hoveredValue, setHoveredValue] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const selectedOption = useMemo(
+    () => options.find((opt) => opt.value === value) || null,
+    [options, value]
+  );
+
+  useEffect(() => {
+    if (!open) {
+      setHoveredValue(null);
+      return;
+    }
+
+    const handlePointerOutside = (e: MouseEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(e.target as Node)
+      ) {
+        setOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handlePointerOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div ref={containerRef} className="relative w-full min-w-0">
+      <button
+        type="button"
+        aria-label={ariaLabel}
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        style={{
+          ...BOX_STYLE,
+          borderColor: open ? "var(--sbt-primary)" : "var(--sbt-border)",
+          color: selectedOption
+            ? "var(--sbt-text-main)"
+            : "var(--sbt-text-muted)",
+        }}
+        className="px-3 text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors"
+      >
+        <span className="truncate font-medium">
+          {selectedOption ? selectedOption.label : placeholder}
+        </span>
+        <ChevronDown
+          style={{ color: "var(--sbt-text-muted)" }}
+          className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
+            open ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          aria-label={ariaLabel}
+          style={{
+            backgroundColor: "var(--sbt-card-bg)",
+            border: "1px solid var(--sbt-border)",
+            borderRadius: "var(--sbt-input-radius)",
+            boxShadow: "0 10px 25px rgba(0, 0, 0, 0.28)",
+          }}
+          className="absolute left-0 right-0 top-[40px] z-30 max-h-48 overflow-y-auto p-1 space-y-0.5"
+        >
+          {options.length === 0 ? (
+            <div
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="px-3 py-2 text-xs text-center"
+            >
+              No options available
+            </div>
+          ) : (
+            options.map((opt) => {
+              const isSelected = opt.value === value;
+              const isHovered = hoveredValue === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  onMouseEnter={() => setHoveredValue(opt.value)}
+                  onMouseLeave={() => setHoveredValue(null)}
+                  onClick={() => {
+                    onChange(opt.value);
+                    setOpen(false);
+                  }}
+                  style={{
+                    backgroundColor: isSelected
+                      ? "var(--sbt-primary)"
+                      : isHovered
+                        ? "var(--sbt-subtle-bg)"
+                        : "transparent",
+                    color: isSelected
+                      ? "var(--sbt-primary-text, #ffffff)"
+                      : "var(--sbt-text-main)",
+                    border:
+                      !isSelected && isHovered
+                        ? "1px solid var(--sbt-primary)"
+                        : "1px solid transparent",
+                    borderRadius: "var(--sbt-input-radius)",
+                  }}
+                  className="w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
+                >
+                  <span className="truncate font-medium">{opt.label}</span>
+                  {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                </button>
+              );
+            })
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const MASTER_UNIT_OPTIONS: ErpSelectOption[] = [
+  { value: "Carton", label: "Carton" },
+  { value: "Sack", label: "Sack" },
+];
+
+const SUB_UNIT_OPTIONS: ErpSelectOption[] = [
+  { value: "Box", label: "Box" },
+  { value: "Dozen", label: "Dozen" },
+  { value: "Jar", label: "Jar" },
+  { value: "Sack", label: "Sack" },
+];
 
 export const InventoryUi: React.FC<InventoryUiProps> = ({
   settings,
@@ -95,12 +259,18 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     return list.filter((w) => w && w.isActive !== false);
   }, [settings.warehouses]);
 
+  const warehouseOptions: ErpSelectOption[] = useMemo(() => {
+    if (warehouses.length > 0) {
+      return warehouses.map((w) => ({ value: w.id, label: w.name }));
+    }
+    return [{ value: "wh-main", label: "Main Warehouse" }];
+  }, [warehouses]);
+
   const defaultWhId =
     selectedWarehouseId && selectedWarehouseId !== "ALL"
       ? selectedWarehouseId
-      : warehouses[0]?.id || "wh-main";
+      : warehouseOptions[0]?.value || "wh-main";
 
-  // Collapsible sections (hidden by default so table gets maximum space)
   const [showItemForm, setShowItemForm] = useState(false);
   const [showUpdateStock, setShowUpdateStock] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
@@ -108,37 +278,37 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     undefined
   );
 
-  // Add/Edit item form states
   const [name, setName] = useState("");
   const [urduName, setUrduName] = useState("");
   const [category, setCategory] = useState("");
-  const [masterUnit, setMasterUnit] = useState("Carton");
-  const [subUnit, setSubUnit] = useState("Box");
+  const [masterUnit, setMasterUnit] = useState("");
+  const [subUnit, setSubUnit] = useState("");
   const [subUnitQty, setSubUnitQty] = useState("");
   const [innerQty, setInnerQty] = useState("");
   const [costPrice, setCostPrice] = useState("");
-  const [salePrice, setSalePrice] = useState("");
 
-  // Filter states
   const [filterSearch, setFilterSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("ALL");
   const [stockFilter, setStockFilter] = useState<"ALL" | "LOW" | "OUT">("ALL");
 
-  // Update stock states
   const [adjustSearch, setAdjustSearch] = useState("");
   const [adjustItemId, setAdjustItemId] = useState("");
+  const [adjustDropdownOpen, setAdjustDropdownOpen] = useState(false);
+  const [hoveredAdjustItemId, setHoveredAdjustItemId] = useState<string | null>(
+    null
+  );
+  const adjustContainerRef = useRef<HTMLDivElement | null>(null);
   const [adjustWhId, setAdjustWhId] = useState(defaultWhId);
   const [adjustCartonDelta, setAdjustCartonDelta] = useState("");
   const [adjustSubUnitDelta, setAdjustSubUnitDelta] = useState("");
 
-  // Row press & delete modal states
   const [activeRowId, setActiveRowId] = useState<string | null>(null);
   const [holdingRowId, setHoldingRowId] = useState<string | null>(null);
   const [pendingDeleteItem, setPendingDeleteItem] =
     useState<InventoryItemRecord | null>(null);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
 
-  // Auto-dismissing status banner (2 seconds)
   const [feedback, setFeedback] = useState<{
     type: "error" | "success";
     message: string;
@@ -147,10 +317,36 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   useEffect(() => {
     if (selectedWarehouseId && selectedWarehouseId !== "ALL") {
       setAdjustWhId(selectedWarehouseId);
-    } else if (!adjustWhId && warehouses[0]?.id) {
-      setAdjustWhId(warehouses[0].id);
+    } else if (!adjustWhId && warehouseOptions[0]?.value) {
+      setAdjustWhId(warehouseOptions[0].value);
     }
-  }, [selectedWarehouseId, warehouses, adjustWhId]);
+  }, [selectedWarehouseId, warehouseOptions, adjustWhId]);
+
+  useEffect(() => {
+    if (!adjustDropdownOpen) {
+      setHoveredAdjustItemId(null);
+      return;
+    }
+    const handlePointerOutside = (e: MouseEvent) => {
+      if (
+        adjustContainerRef.current &&
+        !adjustContainerRef.current.contains(e.target as Node)
+      ) {
+        setAdjustDropdownOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAdjustDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [adjustDropdownOpen]);
 
   useEffect(() => {
     return () => {
@@ -176,12 +372,11 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     setName("");
     setUrduName("");
     setCategory("");
-    setMasterUnit("Carton");
-    setSubUnit("Box");
+    setMasterUnit("");
+    setSubUnit("");
     setSubUnitQty("");
     setInnerQty("");
     setCostPrice("");
-    setSalePrice("");
   };
 
   const resetAllFilters = () => {
@@ -190,10 +385,13 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     setStockFilter("ALL");
   };
 
-  const categoryOptions = useMemo(
-    () => getUniqueInventoryCategories(items),
-    [items]
-  );
+  const categoryOptions: ErpSelectOption[] = useMemo(() => {
+    const unique = getUniqueInventoryCategories(items);
+    return [
+      { value: "ALL", label: "All Categories" },
+      ...unique.map((cat) => ({ value: cat, label: cat })),
+    ];
+  }, [items]);
 
   const summary = useMemo(
     () => calculateInventorySummary(items, selectedWarehouseId),
@@ -211,37 +409,84 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     [items, filterSearch, selectedCategory, stockFilter, selectedWarehouseId]
   );
 
+  // Preserve each item's table index so Item No (01, 02, 03...) matches table 1-to-1
+  const indexedItems = useMemo(
+    () =>
+      items.map((item, idx) => ({
+        item,
+        itemNo: item.sku || formatItemNumber(idx + 1),
+      })),
+    [items]
+  );
+
   const matchingAdjustItems = useMemo(() => {
     const q = adjustSearch.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter(
-      (it) =>
-        it.name.toLowerCase().includes(q) ||
-        it.sku.toLowerCase().includes(q) ||
-        (it.urduName || "").toLowerCase().includes(q)
+    if (!q) return indexedItems;
+    return indexedItems.filter(
+      ({ item, itemNo }) =>
+        item.name.toLowerCase().includes(q) ||
+        itemNo.toLowerCase().includes(q) ||
+        item.sku.toLowerCase().includes(q) ||
+        (item.urduName || "").toLowerCase().includes(q)
     );
-  }, [items, adjustSearch]);
+  }, [indexedItems, adjustSearch]);
+
+  const selectedAdjustItem = useMemo(
+    () => items.find((it) => it.id === adjustItemId) || null,
+    [items, adjustItemId]
+  );
+
+  const previewPackPcs = useMemo(() => {
+    const subQty = Number(subUnitQty || 0);
+    const innQty = Number(innerQty || 0);
+    if (subQty > 0 && innQty > 0) {
+      return subQty * innQty;
+    }
+    return 0;
+  }, [subUnitQty, innerQty]);
+
+  const previewIncomingPcs = useMemo(() => {
+    if (!selectedAdjustItem) return 0;
+    const breakdown = getItemUnitBreakdown(selectedAdjustItem, 0);
+    const cartons = Math.max(0, Number(adjustCartonDelta || 0) || 0);
+    const subUnits = Math.max(0, Number(adjustSubUnitDelta || 0) || 0);
+    return (
+      cartons * breakdown.subUnitQtyPerMaster * breakdown.innerPcsPerSubUnit +
+      subUnits * breakdown.innerPcsPerSubUnit
+    );
+  }, [selectedAdjustItem, adjustCartonDelta, adjustSubUnitDelta]);
 
   const handleAdjustSearchChange = (val: string) => {
     setAdjustSearch(val);
+    setAdjustDropdownOpen(true);
     const trimmed = val.trim().toLowerCase();
     if (!trimmed) {
       setAdjustItemId("");
       return;
     }
-    const exactMatch = items.find(
-      (it) =>
-        it.sku.toLowerCase() === trimmed ||
-        it.name.toLowerCase() === trimmed ||
-        `${it.sku} - ${it.name}`.toLowerCase() === trimmed
+
+    const exactMatch = indexedItems.find(
+      ({ item, itemNo }) =>
+        itemNo.toLowerCase() === trimmed ||
+        item.sku.toLowerCase() === trimmed ||
+        item.name.toLowerCase() === trimmed ||
+        `${itemNo} - ${item.name}`.toLowerCase() === trimmed ||
+        `${item.sku} - ${item.name}`.toLowerCase() === trimmed
     );
+
     if (exactMatch) {
-      setAdjustItemId(exactMatch.id);
+      setAdjustItemId(exactMatch.item.id);
     } else if (matchingAdjustItems.length === 1) {
-      setAdjustItemId(matchingAdjustItems[0].id);
+      setAdjustItemId(matchingAdjustItems[0].item.id);
     } else {
       setAdjustItemId("");
     }
+  };
+
+  const handleSelectAdjustItem = (item: InventoryItemRecord, itemNo: string) => {
+    setAdjustItemId(item.id);
+    setAdjustSearch(`${itemNo} - ${item.name}`);
+    setAdjustDropdownOpen(false);
   };
 
   const handleToggleAddItem = () => {
@@ -263,34 +508,73 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     setFeedback(null);
   };
 
+  const validateAddItemForm = (): string | null => {
+    if (!name.trim()) return "Please enter Item Name.";
+    if (!urduName.trim()) return "Please enter Urdu Name.";
+    if (!category.trim()) return "Please enter Category.";
+    if (!masterUnit.trim()) return "Please select Master Unit.";
+    if (!subUnit.trim()) return "Please select Sub Unit.";
+
+    const parsedSubQty = Number(subUnitQty);
+    if (
+      !subUnitQty.trim() ||
+      !Number.isFinite(parsedSubQty) ||
+      parsedSubQty <= 0
+    ) {
+      return "Please enter Sub Unit Qty greater than 0.";
+    }
+
+    const parsedInnerQty = Number(innerQty);
+    if (
+      !innerQty.trim() ||
+      !Number.isFinite(parsedInnerQty) ||
+      parsedInnerQty <= 0
+    ) {
+      return "Please enter Inner Qty greater than 0.";
+    }
+
+    const parsedCost = Number(costPrice);
+    if (
+      !costPrice.trim() ||
+      !Number.isFinite(parsedCost) ||
+      parsedCost <= 0
+    ) {
+      return "Please enter Cost / Purchase greater than 0.";
+    }
+
+    return null;
+  };
+
   const handleSaveItem = () => {
-    const sku =
-      items.find((i) => i.id === editingItemId)?.sku ||
-      `ITM-${String(items.length + 1).padStart(3, "0")}-${Date.now()
-        .toString()
-        .slice(-3)}`;
+    const validationError = validateAddItemForm();
+    if (validationError) {
+      setFeedback({
+        type: "error",
+        message: validationError,
+      });
+      return;
+    }
+
+    const existingItem = items.find((i) => i.id === editingItemId);
+    const sku = existingItem?.sku || formatItemNumber(items.length + 1);
 
     const res = upsertInventoryItem(settings, items, {
       id: editingItemId,
       sku,
-      name,
-      urduName,
-      category,
+      name: name.trim(),
+      urduName: urduName.trim(),
+      category: category.trim(),
       unit: "pcs",
-      packType: subUnit,
-      masterUnit,
-      subUnit,
-      subUnitQty: Number(subUnitQty || 0),
-      innerQty: Number(innerQty || 0),
-      costPrice: Number(costPrice || 0),
-      salePrice: Number(salePrice || 0),
-      reorderLevel: items.find((i) => i.id === editingItemId)?.reorderLevel ?? 5,
+      packType: subUnit.trim(),
+      masterUnit: masterUnit.trim(),
+      subUnit: subUnit.trim(),
+      subUnitQty: Number(subUnitQty),
+      innerQty: Number(innerQty),
+      costPrice: Number(costPrice),
+      salePrice: existingItem?.salePrice ?? 0,
+      reorderLevel: existingItem?.reorderLevel ?? 5,
       warehouseId: adjustWhId || defaultWhId,
-      initialQty:
-        !editingItemId && (Number(subUnitQty || 0) > 0 || Number(innerQty || 0) > 0)
-          ? Math.max(1, Number(subUnitQty || 1)) *
-            Math.max(1, Number(innerQty || 1))
-          : 0,
+      initialQty: 0,
     });
 
     if (!res.ok || !res.nextItems) {
@@ -306,18 +590,19 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     resetFormFields();
     setFeedback({
       type: "success",
-      message: editingItemId ? "Item updated." : "New item added to inventory.",
+      message: editingItemId ? "Item updated." : "New item added.",
     });
   };
 
   const handleApplyAdjust = () => {
     const resolvedItem =
-      items.find((it) => it.id === adjustItemId) || matchingAdjustItems[0];
+      items.find((it) => it.id === adjustItemId) ||
+      matchingAdjustItems[0]?.item;
 
     if (!resolvedItem) {
       setFeedback({
         type: "error",
-        message: "Search and select a valid item by name or code.",
+        message: "Search and select a valid item first.",
       });
       return;
     }
@@ -340,30 +625,63 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     commitItems(res.nextItems);
     setAdjustCartonDelta("");
     setAdjustSubUnitDelta("");
+    setAdjustDropdownOpen(false);
     setFeedback({
       type: "success",
-      message: `Added ${res.addedPieces ?? 0} pcs to warehouse stock.`,
+      message: `Added ${res.addedPieces ?? 0} pcs to stock.`,
     });
   };
 
-  const startRowPress = (itemId: string) => {
-    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    setHoldingRowId(itemId);
-    holdTimerRef.current = setTimeout(() => {
-      setActiveRowId(itemId);
-      setHoldingRowId(null);
-    }, 400);
-  };
-
-  const endRowPress = (itemId: string) => {
+  const clearHoldTimer = () => {
     if (holdTimerRef.current) {
       clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
     }
+  };
+
+  const handleRowPointerDown = (
+    e: React.PointerEvent<HTMLTableRowElement>,
+    itemId: string
+  ) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    clearHoldTimer();
+    pointerStartRef.current = { x: e.clientX, y: e.clientY };
+    setHoldingRowId(itemId);
+    holdTimerRef.current = setTimeout(() => {
+      setActiveRowId(itemId);
+      setHoldingRowId(null);
+      pointerStartRef.current = null;
+    }, 400);
+  };
+
+  const handleRowPointerMove = (e: React.PointerEvent<HTMLTableRowElement>) => {
+    if (!pointerStartRef.current) return;
+    const dx = Math.abs(e.clientX - pointerStartRef.current.x);
+    const dy = Math.abs(e.clientY - pointerStartRef.current.y);
+    if (dx > 8 || dy > 8) {
+      clearHoldTimer();
+      setHoldingRowId(null);
+      pointerStartRef.current = null;
+    }
+  };
+
+  const handleRowPointerUp = (
+    e: React.PointerEvent<HTMLTableRowElement>,
+    itemId: string
+  ) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    clearHoldTimer();
+    pointerStartRef.current = null;
     if (holdingRowId === itemId) {
       setHoldingRowId(null);
       setActiveRowId((prev) => (prev === itemId ? null : itemId));
     }
+  };
+
+  const handleRowPointerCancel = () => {
+    clearHoldTimer();
+    setHoldingRowId(null);
+    pointerStartRef.current = null;
   };
 
   const requestDeleteItem = (item: InventoryItemRecord) => {
@@ -398,10 +716,10 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     });
   };
 
-  const hasActiveFilter =
-    filterSearch.trim() !== "" ||
-    selectedCategory !== "ALL" ||
-    stockFilter !== "ALL";
+  const activeFilterCount =
+    (filterSearch.trim() ? 1 : 0) +
+    (selectedCategory !== "ALL" ? 1 : 0) +
+    (stockFilter !== "ALL" ? 1 : 0);
 
   return (
     <div
@@ -415,13 +733,22 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       {pendingDeleteItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <div style={PANEL_STYLE} className="w-full max-w-sm p-4 space-y-3 shadow-xl">
-            <div className="flex items-center gap-2 text-sm font-bold">
-              <Trash2
-                style={{ color: "var(--sbt-danger)" }}
-                className="h-4 w-4 shrink-0"
-              />
-              <span>Confirm Delete</span>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-bold">
+                <Trash2
+                  style={{ color: "var(--sbt-danger)" }}
+                  className="h-4 w-4 shrink-0"
+                />
+                <span>Confirm Delete</span>
+              </div>
+              <span
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-mono"
+              >
+                {pendingDeleteItem.sku}
+              </span>
             </div>
+
             <p
               style={{ color: "var(--sbt-text-muted)" }}
               className="text-xs leading-relaxed"
@@ -431,10 +758,11 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                 style={{ color: "var(--sbt-text-main)" }}
                 className="font-semibold"
               >
-                {pendingDeleteItem.sku} - {pendingDeleteItem.name}
+                {pendingDeleteItem.name}
               </span>
               ? This action cannot be undone.
             </p>
+
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
@@ -452,7 +780,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                   color: "#ffffff",
                   borderRadius: "var(--sbt-input-radius)",
                 }}
-                className="h-8 px-3.5 text-xs font-semibold cursor-pointer"
+                className="h-9 px-3.5 text-xs font-semibold cursor-pointer"
               >
                 Confirm Delete
               </button>
@@ -465,12 +793,12 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       {locked && (
         <div
           style={{
-            backgroundColor: "rgba(239, 68, 68, 0.1)",
+            backgroundColor: "var(--sbt-card-bg)",
             border: "1px solid var(--sbt-danger)",
             color: "var(--sbt-danger)",
             borderRadius: "var(--sbt-input-radius)",
           }}
-          className="flex items-center gap-2 px-3 py-2 text-xs shrink-0"
+          className="flex items-center gap-2 px-3 py-2 text-xs font-medium shrink-0"
         >
           <Lock className="h-4 w-4 shrink-0" />
           <span>
@@ -484,60 +812,78 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       {feedback && (
         <div
           style={{
-            backgroundColor:
-              feedback.type === "error"
-                ? "rgba(239, 68, 68, 0.1)"
-                : "rgba(16, 185, 129, 0.12)",
+            backgroundColor: "var(--sbt-card-bg)",
             border: `1px solid ${
-              feedback.type === "error" ? "var(--sbt-danger)" : "#10b981"
+              feedback.type === "error"
+                ? "var(--sbt-danger)"
+                : "var(--sbt-primary)"
             }`,
-            color: feedback.type === "error" ? "var(--sbt-danger)" : "#10b981",
+            color:
+              feedback.type === "error"
+                ? "var(--sbt-danger)"
+                : "var(--sbt-text-main)",
             borderRadius: "var(--sbt-input-radius)",
           }}
-          className="flex items-center gap-2 px-3 py-1.5 text-xs shrink-0"
+          className="flex items-center gap-2 px-3 py-2 text-xs font-medium shrink-0"
         >
           {feedback.type === "error" ? (
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <AlertCircle className="h-4 w-4 shrink-0" />
           ) : (
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <CheckCircle2
+              style={{ color: "var(--sbt-primary)" }}
+              className="h-4 w-4 shrink-0"
+            />
           )}
           <span>{feedback.message}</span>
         </div>
       )}
 
-      {/* KPI Summary Cards */}
+      {/* Enterprise KPI Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 shrink-0">
         <div style={PANEL_STYLE} className="p-3">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px] flex items-center justify-between"
+            className="text-[11px] font-medium flex items-center justify-between"
           >
-            <span>Active SKUs</span>
-            <PackagePlus className="h-3.5 w-3.5" />
+            <span>Active Items</span>
+            <Layers
+              style={{ color: "var(--sbt-primary)" }}
+              className="h-3.5 w-3.5"
+            />
           </div>
-          <div className="text-base font-bold mt-1">{summary.totalSkus}</div>
+          <div className="text-base font-bold tabular-nums mt-1">
+            {summary.totalSkus.toLocaleString()}
+          </div>
         </div>
 
         <div style={PANEL_STYLE} className="p-3">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px] flex items-center justify-between"
+            className="text-[11px] font-medium flex items-center justify-between"
           >
             <span>Total Units</span>
-            <Warehouse className="h-3.5 w-3.5" />
+            <Boxes
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="h-3.5 w-3.5"
+            />
           </div>
-          <div className="text-base font-bold mt-1">{summary.totalUnits}</div>
+          <div className="text-base font-bold tabular-nums mt-1">
+            {summary.totalUnits.toLocaleString()}
+          </div>
         </div>
 
         <div style={PANEL_STYLE} className="p-3">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px] flex items-center justify-between"
+            className="text-[11px] font-medium flex items-center justify-between"
           >
             <span>Stock Valuation (Cost)</span>
-            <Coins className="h-3.5 w-3.5" />
+            <Coins
+              style={{ color: "var(--sbt-primary)" }}
+              className="h-3.5 w-3.5"
+            />
           </div>
-          <div className="text-base font-bold mt-1">
+          <div className="text-base font-bold tabular-nums mt-1">
             {summary.totalStockValue.toLocaleString()}
           </div>
         </div>
@@ -545,13 +891,16 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         <div style={PANEL_STYLE} className="p-3">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px] flex items-center justify-between"
+            className="text-[11px] font-medium flex items-center justify-between"
           >
             <span>Low / Out of Stock</span>
-            <Warehouse className="h-3.5 w-3.5 text-amber-400" />
+            <Warehouse
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="h-3.5 w-3.5"
+            />
           </div>
-          <div className="text-base font-bold mt-1">
-            <span className="text-amber-400">{summary.lowStockCount}</span>
+          <div className="text-base font-bold tabular-nums mt-1">
+            <span>{summary.lowStockCount}</span>
             <span style={{ color: "var(--sbt-text-muted)" }}> / </span>
             <span style={{ color: "var(--sbt-danger)" }}>
               {summary.outOfStockCount}
@@ -560,47 +909,97 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         </div>
       </div>
 
-      {/* Single-Line Action Bar */}
-      <div className="flex items-center justify-end gap-2 shrink-0">
-        <button
-          type="button"
-          onClick={() => setShowUpdateStock((prev) => !prev)}
-          style={getToggleButtonStyle(showUpdateStock)}
-          className="h-9 px-3.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+      {/* Action Bar */}
+      <div className="flex items-center justify-between gap-2 shrink-0">
+        <div
+          style={{ color: "var(--sbt-text-muted)" }}
+          className="text-xs font-medium tabular-nums flex items-center gap-2"
         >
-          <RefreshCw className="h-3.5 w-3.5" />
-          <span>Update Stock</span>
-        </button>
+          <span>
+            Showing{" "}
+            <strong style={{ color: "var(--sbt-text-main)" }}>
+              {filteredItems.length}
+            </strong>{" "}
+            {filteredItems.length === 1 ? "item" : "items"}
+          </span>
+          {activeRowId && (
+            <span
+              style={{
+                backgroundColor: "var(--sbt-subtle-bg)",
+                color: "var(--sbt-danger)",
+                border: "1px solid var(--sbt-border)",
+              }}
+              className="px-2 py-0.5 rounded text-[11px] font-medium"
+            >
+              Row selected — click Delete
+            </span>
+          )}
+        </div>
 
-        <button
-          type="button"
-          onClick={() => setShowFilters((prev) => !prev)}
-          style={getToggleButtonStyle(showFilters || hasActiveFilter)}
-          className="h-9 px-3.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
-        >
-          <Filter className="h-3.5 w-3.5" />
-          <span>Filter</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowUpdateStock((prev) => !prev)}
+            style={getToggleButtonStyle(showUpdateStock)}
+            className="h-9 px-3.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>Update Stock</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={handleToggleAddItem}
-          disabled={locked}
-          style={getToggleButtonStyle(showItemForm)}
-          className="h-9 px-3.5 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors shrink-0"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          <span>Add Item</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => setShowFilters((prev) => !prev)}
+            style={getToggleButtonStyle(showFilters || activeFilterCount > 0)}
+            className="h-9 px-3.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+          >
+            <Filter className="h-3.5 w-3.5" />
+            <span>Filter</span>
+            {activeFilterCount > 0 && (
+              <span className="ml-0.5 px-1.5 rounded text-[10px] font-bold bg-black/20">
+                {activeFilterCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleAddItem}
+            disabled={locked}
+            style={getToggleButtonStyle(showItemForm)}
+            className="h-9 px-3.5 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors shrink-0"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Add Item</span>
+          </button>
+        </div>
       </div>
 
       {/* Add Item Panel */}
       {showItemForm && (
         <div style={PANEL_STYLE} className="p-3.5 space-y-3 shrink-0">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold tracking-wide uppercase">
-              {editingItemId ? "Edit Item" : "Add Item"}
-            </span>
+          <div
+            style={{ borderBottom: "1px solid var(--sbt-border)" }}
+            className="flex items-center justify-between pb-2"
+          >
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="text-xs font-bold tracking-wide uppercase">
+                {editingItemId ? "Edit Item" : "Add Item"}
+              </span>
+              {previewPackPcs > 0 && (
+                <span
+                  style={{
+                    backgroundColor: "var(--sbt-subtle-bg)",
+                    color: "var(--sbt-text-main)",
+                    border: "1px solid var(--sbt-border)",
+                  }}
+                  className="px-2 py-0.5 rounded text-[11px] font-medium tabular-nums"
+                >
+                  1 {masterUnit || "Master"} = {subUnitQty} {subUnit || "Sub"} (
+                  {previewPackPcs.toLocaleString()} Pcs)
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setShowItemForm(false)}
@@ -621,6 +1020,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               </label>
               <input
                 type="text"
+                required
                 placeholder="Item Name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
@@ -639,6 +1039,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               <input
                 type="text"
                 dir="rtl"
+                required
                 placeholder="اردو نام"
                 value={urduName}
                 onChange={(e) => setUrduName(e.target.value)}
@@ -656,6 +1057,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               </label>
               <input
                 type="text"
+                required
                 placeholder="Category"
                 value={category}
                 onChange={(e) => setCategory(e.target.value)}
@@ -671,16 +1073,13 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               >
                 Master Unit
               </label>
-              <select
-                aria-label="Master Unit"
+              <ErpSelect
+                ariaLabel="Master Unit"
+                placeholder="Master Unit"
                 value={masterUnit}
-                onChange={(e) => setMasterUnit(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              >
-                <option value="Carton">Carton</option>
-                <option value="Sack">Sack</option>
-              </select>
+                options={MASTER_UNIT_OPTIONS}
+                onChange={setMasterUnit}
+              />
             </div>
 
             <div className="flex flex-col gap-1 min-w-0">
@@ -690,17 +1089,13 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               >
                 Sub Unit
               </label>
-              <select
-                aria-label="Sub Unit"
+              <ErpSelect
+                ariaLabel="Sub Unit"
+                placeholder="Sub Unit"
                 value={subUnit}
-                onChange={(e) => setSubUnit(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              >
-                <option value="Box">Box</option>
-                <option value="Jar">Jar</option>
-                <option value="Sack">Sack</option>
-              </select>
+                options={SUB_UNIT_OPTIONS}
+                onChange={setSubUnit}
+              />
             </div>
 
             <div className="flex flex-col gap-1 min-w-0">
@@ -713,7 +1108,8 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               <input
                 type="number"
                 inputMode="numeric"
-                min={0}
+                min={1}
+                required
                 placeholder="Sub Unit Qty"
                 value={subUnitQty}
                 onChange={(e) => setSubUnitQty(e.target.value)}
@@ -732,7 +1128,8 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               <input
                 type="number"
                 inputMode="numeric"
-                min={0}
+                min={1}
+                required
                 placeholder="Inner Qty"
                 value={innerQty}
                 onChange={(e) => setInnerQty(e.target.value)}
@@ -751,7 +1148,8 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               <input
                 type="number"
                 inputMode="numeric"
-                min={0}
+                min={1}
+                required
                 placeholder="Cost / Purchase"
                 value={costPrice}
                 onChange={(e) => setCostPrice(e.target.value)}
@@ -759,38 +1157,27 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                 className={INPUT_CLASS}
               />
             </div>
-
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Sale
-              </label>
-              <input
-                type="number"
-                inputMode="numeric"
-                min={0}
-                placeholder="Sale"
-                value={salePrice}
-                onChange={(e) => setSalePrice(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              />
-            </div>
           </div>
 
-          <div className="flex justify-end pt-1">
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={resetFormFields}
+              style={BOX_STYLE}
+              className="px-3 text-xs font-medium cursor-pointer w-auto"
+            >
+              Clear
+            </button>
             <button
               type="button"
               onClick={handleSaveItem}
               disabled={locked}
               style={{
                 backgroundColor: "var(--sbt-primary)",
-                color: "#ffffff",
+                color: "var(--sbt-primary-text, #ffffff)",
                 borderRadius: "var(--sbt-input-radius)",
               }}
-              className="h-9 px-4 text-xs font-medium disabled:opacity-40 cursor-pointer transition-colors shrink-0"
+              className="h-9 px-4 text-xs font-semibold disabled:opacity-40 cursor-pointer transition-colors shrink-0"
             >
               <span>{editingItemId ? "Update Item" : "Save Item"}</span>
             </button>
@@ -801,10 +1188,45 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       {/* Update Stock Panel */}
       {showUpdateStock && (
         <div style={PANEL_STYLE} className="p-3 space-y-2.5 shrink-0">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold tracking-wide uppercase">
-              Update Stock
-            </span>
+          <div
+            style={{ borderBottom: "1px solid var(--sbt-border)" }}
+            className="flex items-center justify-between pb-2"
+          >
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="text-xs font-bold tracking-wide uppercase">
+                Update Stock
+              </span>
+              {selectedAdjustItem && (
+                <span
+                  style={{
+                    backgroundColor: "var(--sbt-subtle-bg)",
+                    color: "var(--sbt-text-main)",
+                    border: "1px solid var(--sbt-border)",
+                  }}
+                  className="px-2 py-0.5 rounded text-[11px] tabular-nums"
+                >
+                  Current:{" "}
+                  <strong>
+                    {getItemTotalStock(
+                      selectedAdjustItem,
+                      adjustWhId
+                    ).toLocaleString()}
+                  </strong>{" "}
+                  Pcs
+                </span>
+              )}
+              {previewIncomingPcs > 0 && (
+                <span
+                  style={{
+                    backgroundColor: "var(--sbt-primary)",
+                    color: "var(--sbt-primary-text, #ffffff)",
+                  }}
+                  className="px-2 py-0.5 rounded text-[11px] font-semibold tabular-nums"
+                >
+                  +{previewIncomingPcs.toLocaleString()} Pcs
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setShowUpdateStock(false)}
@@ -816,30 +1238,116 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
-            <div className="flex flex-col gap-1 min-w-0">
+            <div
+              ref={adjustContainerRef}
+              className="flex flex-col gap-1 min-w-0 relative"
+            >
               <label
                 style={{ color: "var(--sbt-text-muted)" }}
                 className="text-[11px] font-medium"
               >
-                Select Item (Name / Code)
+                Select Item (No / Name)
               </label>
-              <input
-                type="text"
-                list="inventory-item-search-list"
-                aria-label="Select item to adjust"
-                value={adjustSearch}
-                onChange={(e) => handleAdjustSearchChange(e.target.value)}
-                placeholder="Search item name or code..."
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              />
-              <datalist id="inventory-item-search-list">
-                {matchingAdjustItems.map((it) => (
-                  <option key={it.id} value={`${it.sku} - ${it.name}`}>
-                    {it.sku} - {it.name}
-                  </option>
-                ))}
-              </datalist>
+              <div className="relative flex items-center w-full">
+                <input
+                  type="text"
+                  aria-label="Select item to adjust"
+                  value={adjustSearch}
+                  onFocus={() => setAdjustDropdownOpen(true)}
+                  onChange={(e) => handleAdjustSearchChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleApplyAdjust();
+                    }
+                  }}
+                  placeholder="Search item no or name..."
+                  style={{
+                    ...BOX_STYLE,
+                    paddingRight: "30px",
+                    borderColor: adjustDropdownOpen
+                      ? "var(--sbt-primary)"
+                      : "var(--sbt-border)",
+                  }}
+                  className={INPUT_CLASS}
+                />
+                <button
+                  type="button"
+                  aria-label="Toggle item suggestions"
+                  onClick={() => setAdjustDropdownOpen((prev) => !prev)}
+                  style={{ color: "var(--sbt-text-muted)" }}
+                  className="absolute right-2.5 h-6 w-6 inline-flex items-center justify-center cursor-pointer"
+                >
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                      adjustDropdownOpen ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {adjustDropdownOpen && (
+                <div
+                  role="listbox"
+                  aria-label="Matching items"
+                  style={{
+                    backgroundColor: "var(--sbt-card-bg)",
+                    border: "1px solid var(--sbt-border)",
+                    borderRadius: "var(--sbt-input-radius)",
+                    boxShadow: "0 10px 25px rgba(0, 0, 0, 0.28)",
+                  }}
+                  className="absolute left-0 right-0 top-[62px] z-30 max-h-48 overflow-y-auto p-1 space-y-0.5"
+                >
+                  {matchingAdjustItems.length === 0 ? (
+                    <div
+                      style={{ color: "var(--sbt-text-muted)" }}
+                      className="px-3 py-2 text-xs text-center"
+                    >
+                      No matching items
+                    </div>
+                  ) : (
+                    matchingAdjustItems.map(({ item: it, itemNo }) => {
+                      const isSelected = it.id === adjustItemId;
+                      const isHovered = hoveredAdjustItemId === it.id;
+                      return (
+                        <button
+                          key={it.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onMouseEnter={() => setHoveredAdjustItemId(it.id)}
+                          onMouseLeave={() => setHoveredAdjustItemId(null)}
+                          onClick={() => handleSelectAdjustItem(it, itemNo)}
+                          style={{
+                            backgroundColor: isSelected
+                              ? "var(--sbt-primary)"
+                              : isHovered
+                                ? "var(--sbt-subtle-bg)"
+                                : "transparent",
+                            color: isSelected
+                              ? "var(--sbt-primary-text, #ffffff)"
+                              : "var(--sbt-text-main)",
+                            border:
+                              !isSelected && isHovered
+                                ? "1px solid var(--sbt-primary)"
+                                : "1px solid transparent",
+                            borderRadius: "var(--sbt-input-radius)",
+                          }}
+                          className="w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
+                        >
+                          <span className="truncate font-medium">
+                            <span className="font-mono">{itemNo}</span> -{" "}
+                            {it.name}
+                          </span>
+                          {isSelected && (
+                            <Check className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="flex flex-col gap-1 min-w-0">
@@ -849,23 +1357,13 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               >
                 Warehouse
               </label>
-              <select
-                aria-label="Select Warehouse for Adjustment"
+              <ErpSelect
+                ariaLabel="Select Warehouse for Adjustment"
+                placeholder="Select Warehouse"
                 value={adjustWhId}
-                onChange={(e) => setAdjustWhId(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              >
-                {warehouses.length > 0 ? (
-                  warehouses.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name}
-                    </option>
-                  ))
-                ) : (
-                  <option value="wh-main">Main Warehouse</option>
-                )}
-              </select>
+                options={warehouseOptions}
+                onChange={setAdjustWhId}
+              />
             </div>
 
             <div className="flex flex-col gap-1 min-w-0">
@@ -890,6 +1388,10 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === "-" || e.key === "e" || e.key === "E") {
                     e.preventDefault();
+                  }
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleApplyAdjust();
                   }
                 }}
                 placeholder="Carton Qty (+)"
@@ -921,6 +1423,10 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                   if (e.key === "-" || e.key === "e" || e.key === "E") {
                     e.preventDefault();
                   }
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleApplyAdjust();
+                  }
                 }}
                 placeholder="Sub Unit Qty (+)"
                 style={BOX_STYLE}
@@ -935,10 +1441,10 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                 disabled={locked}
                 style={{
                   backgroundColor: "var(--sbt-primary)",
-                  color: "#ffffff",
+                  color: "var(--sbt-primary-text, #ffffff)",
                   borderRadius: "var(--sbt-input-radius)",
                 }}
-                className="h-9 w-full px-4 text-xs font-medium disabled:opacity-40 cursor-pointer transition-colors shrink-0"
+                className="h-9 w-full px-4 text-xs font-semibold disabled:opacity-40 cursor-pointer transition-colors shrink-0"
               >
                 <span>Update Stock</span>
               </button>
@@ -950,12 +1456,15 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       {/* Filter Panel */}
       {showFilters && (
         <div style={PANEL_STYLE} className="p-3 space-y-2.5 shrink-0">
-          <div className="flex items-center justify-between">
+          <div
+            style={{ borderBottom: "1px solid var(--sbt-border)" }}
+            className="flex items-center justify-between pb-2"
+          >
             <span className="text-xs font-bold tracking-wide uppercase">
               Filter Inventory
             </span>
             <div className="flex items-center gap-3">
-              {hasActiveFilter && (
+              {activeFilterCount > 0 && (
                 <button
                   type="button"
                   onClick={resetAllFilters}
@@ -988,27 +1497,20 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                 aria-label="Search Inventory"
                 value={filterSearch}
                 onChange={(e) => setFilterSearch(e.target.value)}
-                placeholder="Search SKU, name, or Urdu..."
+                placeholder="Search item no, name, or Urdu..."
                 style={{ ...BOX_STYLE, paddingLeft: "30px" }}
                 className={INPUT_CLASS}
               />
             </div>
 
             <div className="min-w-0">
-              <select
-                aria-label="Filter by Category"
+              <ErpSelect
+                ariaLabel="Filter by Category"
+                placeholder="All Categories"
                 value={selectedCategory}
-                onChange={(e) => setSelectedCategory(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              >
-                <option value="ALL">All Categories</option>
-                {categoryOptions.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
+                options={categoryOptions}
+                onChange={setSelectedCategory}
+              />
             </div>
 
             <div className="grid grid-cols-3 gap-1.5">
@@ -1029,13 +1531,15 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                       backgroundColor: active
                         ? "var(--sbt-primary)"
                         : "var(--sbt-input-bg)",
-                      color: active ? "#ffffff" : "var(--sbt-text-main)",
+                      color: active
+                        ? "var(--sbt-primary-text, #ffffff)"
+                        : "var(--sbt-text-main)",
                       border: `1px solid ${
                         active ? "var(--sbt-primary)" : "var(--sbt-border)"
                       }`,
                       borderRadius: "var(--sbt-input-radius)",
                     }}
-                    className="h-9 px-2 text-xs font-medium cursor-pointer transition-colors truncate"
+                    className="h-9 px-2 text-xs font-semibold cursor-pointer transition-colors truncate"
                   >
                     {tab.label}
                   </button>
@@ -1046,9 +1550,9 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         </div>
       )}
 
-      {/* Inventory Table */}
+      {/* Inventory Table with Zebra Rows & Item No */}
       <div style={PANEL_STYLE} className="flex-1 min-h-0 overflow-auto">
-        <table className="w-full text-center border-collapse text-xs select-none">
+        <table className="w-full text-center border-collapse text-xs tabular-nums select-none">
           <thead
             style={{
               backgroundColor: "var(--sbt-subtle-bg)",
@@ -1058,8 +1562,9 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             className="sticky top-0 z-10"
           >
             <tr>
-              <th className="py-2.5 px-2.5 font-semibold text-center">#</th>
-              <th className="py-2.5 px-3 font-semibold text-center">SKU</th>
+              <th className="py-2.5 px-3 font-semibold text-center">
+                Item No
+              </th>
               <th className="py-2.5 px-3 font-semibold text-center">
                 Item Name
               </th>
@@ -1074,7 +1579,6 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                 Sub Unit
               </th>
               <th className="py-2.5 px-3 font-semibold text-center">Cost</th>
-              <th className="py-2.5 px-3 font-semibold text-center">Sale</th>
               <th className="py-2.5 px-3 font-semibold text-center">
                 Total Pcs
               </th>
@@ -1084,7 +1588,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             {filteredItems.length === 0 ? (
               <tr>
                 <td
-                  colSpan={10}
+                  colSpan={8}
                   style={{ color: "var(--sbt-text-muted)" }}
                   className="py-8 text-center text-xs"
                 >
@@ -1093,82 +1597,96 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               </tr>
             ) : (
               filteredItems.map((item, index) => {
+                const itemNo = item.sku || formatItemNumber(index + 1);
                 const totalPcs = getItemTotalStock(item, selectedWarehouseId);
                 const breakdown = getItemUnitBreakdown(item, totalPcs);
                 const isLow =
                   totalPcs > 0 && totalPcs <= (item.reorderLevel || 0);
                 const isOut = totalPcs <= 0;
                 const isSelectedForDelete = activeRowId === item.id;
+                const isZebraEven = index % 2 === 1;
 
                 return (
                   <tr
                     key={item.id}
-                    onMouseDown={() => startRowPress(item.id)}
-                    onMouseUp={() => endRowPress(item.id)}
-                    onMouseLeave={() => {
-                      if (holdTimerRef.current) {
-                        clearTimeout(holdTimerRef.current);
-                        holdTimerRef.current = null;
-                      }
-                      if (holdingRowId === item.id) {
-                        setHoldingRowId(null);
-                      }
-                    }}
-                    onTouchStart={() => startRowPress(item.id)}
-                    onTouchEnd={() => endRowPress(item.id)}
+                    onPointerDown={(e) => handleRowPointerDown(e, item.id)}
+                    onPointerMove={handleRowPointerMove}
+                    onPointerUp={(e) => handleRowPointerUp(e, item.id)}
+                    onPointerCancel={handleRowPointerCancel}
+                    onPointerLeave={handleRowPointerCancel}
                     style={{
                       borderBottom: "1px solid var(--sbt-border)",
                       backgroundColor: isSelectedForDelete
-                        ? "rgba(239, 68, 68, 0.08)"
-                        : undefined,
+                        ? "var(--sbt-subtle-bg)"
+                        : isZebraEven
+                          ? "var(--sbt-subtle-bg)"
+                          : "transparent",
                     }}
-                    className="hover:opacity-95 cursor-pointer"
+                    className="cursor-pointer transition-colors"
                   >
                     <td
                       style={{ color: "var(--sbt-text-muted)" }}
-                      className="py-2 px-2.5 font-semibold text-center"
+                      className="py-2 px-3 font-mono font-semibold text-center"
                     >
-                      {index + 1}
-                    </td>
-                    <td className="py-2 px-3 font-mono text-[11px] text-center">
-                      {item.sku}
+                      {itemNo}
                     </td>
                     <td className="py-2 px-3 font-semibold text-center">
                       {item.name}
                     </td>
                     <td
                       dir="rtl"
-                      className="font-urdu py-2 px-3 text-sm text-center"
+                      className="font-urdu py-2.5 px-3 text-sm leading-relaxed text-center"
                     >
                       {item.urduName || "—"}
                     </td>
                     <td
                       style={{ color: "var(--sbt-text-muted)" }}
-                      className="py-2 px-3 text-center"
+                      className="py-2 px-3 text-center font-medium"
                     >
-                      {item.category || "General"}
-                    </td>
-                    <td className="py-2 px-3 text-center font-medium">
-                      {formatCleanNumber(breakdown.masterUnitsInStock)}
-                    </td>
-                    <td className="py-2 px-3 text-center font-medium">
-                      {formatCleanNumber(breakdown.subUnitsInStock)}
+                      {item.category || "—"}
                     </td>
                     <td className="py-2 px-3 text-center">
-                      {(item.costPrice || 0).toLocaleString()}
+                      <div className="font-semibold">
+                        {formatCleanNumber(breakdown.masterUnitsInStock)}
+                      </div>
+                      {breakdown.masterUnitLabel && (
+                        <div
+                          style={{ color: "var(--sbt-text-muted)" }}
+                          className="text-[10px]"
+                        >
+                          {breakdown.masterUnitLabel}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2 px-3 text-center">
-                      {(item.salePrice || 0).toLocaleString()}
+                      <div className="font-semibold">
+                        {formatCleanNumber(breakdown.subUnitsInStock)}
+                      </div>
+                      {breakdown.subUnitLabel && (
+                        <div
+                          style={{ color: "var(--sbt-text-muted)" }}
+                          className="text-[10px]"
+                        >
+                          {breakdown.subUnitLabel}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2 px-3 text-center font-medium">
+                      <div>{(item.costPrice || 0).toLocaleString()}</div>
+                      <div
+                        style={{ color: "var(--sbt-text-muted)" }}
+                        className="text-[10px]"
+                      >
+                        PKR / pc
+                      </div>
                     </td>
                     <td className="py-2 px-3 text-center font-bold">
-                      <div className="inline-flex items-center justify-center gap-2.5">
+                      <div className="inline-flex items-center justify-center gap-2">
                         {isSelectedForDelete && (
                           <button
                             type="button"
-                            onMouseDown={(e) => e.stopPropagation()}
-                            onMouseUp={(e) => e.stopPropagation()}
-                            onTouchStart={(e) => e.stopPropagation()}
-                            onTouchEnd={(e) => e.stopPropagation()}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onPointerUp={(e) => e.stopPropagation()}
                             onClick={() => requestDeleteItem(item)}
                             disabled={locked}
                             style={{ color: "var(--sbt-danger)" }}
@@ -1183,11 +1701,11 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                             color: isOut
                               ? "var(--sbt-danger)"
                               : isLow
-                                ? "#f59e0b"
-                                : "#10b981",
+                                ? "var(--sbt-text-main)"
+                                : "var(--sbt-primary)",
                           }}
                         >
-                          {totalPcs}
+                          {totalPcs.toLocaleString()}
                         </span>
                       </div>
                     </td>

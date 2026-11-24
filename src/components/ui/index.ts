@@ -1,6 +1,6 @@
 export { SurfaceCard } from "./SurfaceCard";
 export { ActionButton } from "./ActionButton";
-export { SearchBar } from "./SearchBar";
+export { SearchBar, SearchSelectDropdown, type DropdownOption } from "./SearchBar";
 export {
   TextInput,
   SelectInput,
