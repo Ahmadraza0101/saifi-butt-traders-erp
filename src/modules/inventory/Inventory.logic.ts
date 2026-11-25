@@ -1,3 +1,5 @@
+import type React from "react";
+import type { SelectOptionItem } from "@/components/ui";
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
 import { ErpSettingsState } from "@/types/erp.types";
 
@@ -52,6 +54,8 @@ export type InventoryAuditMovementType =
   | "TRANSFER_IN"
   | "ITEM_UPDATED"
   | "ITEM_DELETED";
+
+export type AuditMovementFilter = "ALL" | InventoryAuditMovementType;
 
 export interface InventoryAuditEntry {
   id: string;
@@ -153,6 +157,72 @@ export interface InventoryActionResult {
   auditEntries?: InventoryAuditEntry[];
 }
 
+export interface DoiMetricsResult {
+  formattedDays: string;
+  dailyBurnRate: number;
+}
+
+export interface TurnoverMetricsResult {
+  ratio: number;
+  formattedRatio: string;
+  outboundPcs: number;
+  outboundCostValue: number;
+}
+
+export interface CsvImportResult {
+  ok: boolean;
+  error?: string;
+  nextItems?: InventoryItemRecord[];
+  appendedLogs?: InventoryAuditEntry[];
+  importedCount: number;
+  skippedCount: number;
+}
+
+export const AUDIT_STORAGE_KEY = "sbt_inventory_audit_log_v1";
+
+export const MASTER_UNIT_OPTIONS: SelectOptionItem[] = [
+  { value: "Carton", label: "Carton" },
+  { value: "Sack", label: "Sack" },
+  { value: "Bundle", label: "Bundle" },
+];
+
+export const SUB_UNIT_OPTIONS: SelectOptionItem[] = [
+  { value: "Box", label: "Box" },
+  { value: "Dozen", label: "Dozen" },
+  { value: "Jar", label: "Jar" },
+  { value: "Pack", label: "Pack" },
+  { value: "Sack", label: "Sack" },
+];
+
+export const ADJUSTMENT_MODE_OPTIONS: SelectOptionItem[] = [
+  { value: "STOCK_IN", label: "Stock In (+)" },
+  { value: "STOCK_OUT", label: "Stock Out (-)" },
+  { value: "DAMAGE", label: "Damage / Expiry" },
+  { value: "CYCLE_COUNT", label: "Physical Count" },
+];
+
+export const SORT_OPTIONS: SelectOptionItem[] = [
+  { value: "sku:asc", label: "Sort: Item No (01 → 99)" },
+  { value: "name:asc", label: "Sort: Name (A → Z)" },
+  { value: "stock:desc", label: "Sort: Highest Stock First" },
+  { value: "stock:asc", label: "Sort: Lowest Stock First" },
+  { value: "valuation:desc", label: "Sort: Highest Value First" },
+  { value: "costPrice:desc", label: "Sort: Highest Cost First" },
+];
+
+export const AUDIT_TYPE_OPTIONS: SelectOptionItem[] = [
+  { value: "ALL", label: "All Movements" },
+  { value: "STOCK_IN", label: "Stock In (+)" },
+  { value: "STOCK_OUT", label: "Stock Out (-)" },
+  { value: "TRANSFER_OUT", label: "Transfer Out" },
+  { value: "TRANSFER_IN", label: "Transfer In" },
+  { value: "DAMAGE", label: "Damage / Write-off" },
+  { value: "CYCLE_COUNT", label: "Physical Count" },
+  { value: "OPENING", label: "Opening Stock" },
+  { value: "ITEM_UPDATED", label: "Item Updated" },
+  { value: "ITEM_DELETED", label: "Item Deleted" },
+];
+
 function toSafeFiniteNumber(value: unknown, fallback = 0): number {
   const num = Number(value);
   return Number.isFinite(num) ? num : fallback;
@@ -168,6 +238,216 @@ function roundCurrency(value: number): number {
   if (!Number.isFinite(value)) return 0;
   const rounded = Math.round(value * 100) / 100;
   return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function roundUnitRate(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const rounded = Math.round(value * 10000) / 10000;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+export function blockNonPositiveNumericKeys(
+  e: React.KeyboardEvent<HTMLInputElement>,
+  allowDecimal = false
+): void {
+  const blocked = allowDecimal ? ["-", "+", "e", "E"] : ["-", "+", ".", "e", "E"];
+  if (blocked.includes(e.key)) {
+    e.preventDefault();
+  }
+}
+
+export function sanitizeNonNegativeInput(
+  raw: string,
+  allowDecimal = false
+): string {
+  if (raw === "") return "";
+  if (!allowDecimal) {
+    const cleaned = raw.replace(/[^0-9]/g, "");
+    if (!cleaned) return "";
+    const num = Number(cleaned);
+    return Number.isFinite(num) && num >= 0 ? cleaned : "";
+  }
+
+  const stripped = raw.replace(/[^0-9.]/g, "");
+  if (!stripped) return "";
+  const firstDotIndex = stripped.indexOf(".");
+  const normalized =
+    firstDotIndex === -1
+      ? stripped
+      : stripped.slice(0, firstDotIndex + 1) +
+        stripped.slice(firstDotIndex + 1).replace(/\./g, "");
+
+  if (normalized === ".") return "0.";
+  const num = Number(normalized);
+  if (!Number.isFinite(num) || num < 0) return "";
+  return normalized;
+}
+
+export function parseCsvRows(csvText: string): string[][] {
+  const rows: string[][] = [];
+  let currentRow: string[] = [];
+  let currentField = "";
+  let inQuotes = false;
+
+  const normalized = csvText
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
+
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    const next = normalized[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        currentField += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        currentField += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      currentRow.push(currentField.trim());
+      currentField = "";
+    } else if (ch === "\n") {
+      currentRow.push(currentField.trim());
+      if (currentRow.some((cell) => cell.length > 0)) {
+        rows.push(currentRow);
+      }
+      currentRow = [];
+      currentField = "";
+    } else {
+      currentField += ch;
+    }
+  }
+
+  if (currentField.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentField.trim());
+    if (currentRow.some((cell) => cell.length > 0)) {
+      rows.push(currentRow);
+    }
+  }
+
+  return rows;
+}
+
+export function parseNumericCell(raw?: string): number {
+  if (!raw) return 0;
+  const cleaned = raw.replace(/[^0-9.-]/g, "");
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : 0;
+}
+
+export function parsePackSpecFromCombinedText(raw?: string): {
+  masterUnit?: string;
+  subUnit?: string;
+  subUnitQty?: number;
+  innerQty?: number;
+} {
+  if (!raw) return {};
+  const match = raw.match(
+    /(?:1\s+)?([A-Za-z]+)\s*=\s*(\d+(?:\.\d+)?)\s+([A-Za-z]+)(?:\s*\((\d+(?:\.\d+)?)\s*pcs\))?/i
+  );
+  if (!match) return {};
+
+  const masterUnit = match[1]?.trim();
+  const subUnitQty = Number(match[2] || 0);
+  const subUnit = match[3]?.trim();
+  const totalPcs = Number(match[4] || 0);
+  const innerQty =
+    totalPcs > 0 && subUnitQty > 0 ? Math.round(totalPcs / subUnitQty) : 0;
+
+  return {
+    ...(masterUnit ? { masterUnit } : {}),
+    ...(subUnit ? { subUnit } : {}),
+    ...(subUnitQty > 0 ? { subUnitQty } : {}),
+    ...(innerQty > 0 ? { innerQty } : {}),
+  };
+}
+
+export function loadInitialAuditLogs(
+  settings: ErpSettingsState
+): InventoryAuditEntry[] {
+  const settingsLogs = (
+    settings as ErpSettingsState & {
+      inventoryAuditLog?: InventoryAuditEntry[];
+    }
+  ).inventoryAuditLog;
+  if (Array.isArray(settingsLogs) && settingsLogs.length > 0) {
+    return settingsLogs;
+  }
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(AUDIT_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveAuditLogsToStorage(next: InventoryAuditEntry[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(AUDIT_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function appendAuditLogEntries(
+  existingLogs: InventoryAuditEntry[],
+  entries?: InventoryAuditEntry[]
+): InventoryAuditEntry[] {
+  if (!entries || entries.length === 0) return existingLogs;
+  return [...entries, ...existingLogs].slice(0, 300);
+}
+
+export function filterAuditLogEntries(
+  logs: InventoryAuditEntry[],
+  filters: {
+    type?: AuditMovementFilter;
+    warehouseId?: string;
+  }
+): InventoryAuditEntry[] {
+  const typeFilter = filters.type ?? "ALL";
+  const whFilter = filters.warehouseId ?? "ALL";
+
+  return logs.filter((entry) => {
+    if (typeFilter !== "ALL" && entry.type !== typeFilter) return false;
+    if (whFilter !== "ALL" && entry.warehouseId !== whFilter) return false;
+    return true;
+  });
+}
+
+export function getPerPieceCost(
+  item: Pick<InventoryItemRecord, "costPrice" | "innerQty">
+): number {
+  const subUnitCost = Math.max(0, toSafeFiniteNumber(item?.costPrice, 0));
+  const innerQty = toSafeFiniteNumber(item?.innerQty, 0);
+  if (subUnitCost <= 0) return 0;
+  if (innerQty > 0) {
+    return roundUnitRate(subUnitCost / innerQty);
+  }
+  return roundUnitRate(subUnitCost);
+}
+
+export function calculateItemStockValuation(
+  item: Pick<InventoryItemRecord, "costPrice" | "innerQty">,
+  totalPcs: number
+): number {
+  const safePcs = Math.max(0, toSafeFiniteNumber(totalPcs, 0));
+  const subUnitCost = Math.max(0, toSafeFiniteNumber(item?.costPrice, 0));
+  const innerQty = toSafeFiniteNumber(item?.innerQty, 0);
+
+  if (safePcs <= 0 || subUnitCost <= 0) return 0;
+  if (innerQty > 0) {
+    return roundCurrency((safePcs * subUnitCost) / innerQty);
+  }
+  return roundCurrency(safePcs * subUnitCost);
 }
 
 function resolveWarehouseLabel(
@@ -453,7 +733,7 @@ export function calculateInventorySummary(
 
   for (const item of activeItems) {
     const qty = getItemTotalStock(item, selectedWarehouseId);
-    const cost = Math.max(0, toSafeFiniteNumber(item.costPrice, 0));
+    const perPieceCost = getPerPieceCost(item);
     const sale = Math.max(0, toSafeFiniteNumber(item.salePrice, 0));
     const reorder = Math.max(0, toSafeFiniteNumber(item.reorderLevel, 0));
     const breakdown = getItemUnitBreakdown(item, qty);
@@ -462,9 +742,11 @@ export function calculateInventorySummary(
     totalMasterCartons = roundQuantity(
       totalMasterCartons + breakdown.masterUnitsInStock
     );
-    totalStockValue = roundCurrency(totalStockValue + qty * cost);
+    totalStockValue = roundCurrency(
+      totalStockValue + calculateItemStockValuation(item, qty)
+    );
     potentialRetailValue = roundCurrency(
-      potentialRetailValue + qty * (sale > 0 ? sale : cost)
+      potentialRetailValue + qty * (sale > 0 ? sale : perPieceCost)
     );
 
     if (qty <= 0) {
@@ -485,6 +767,483 @@ export function calculateInventorySummary(
     lowStockCount,
     outOfStockCount,
     healthyStockCount,
+  };
+}
+
+export function calculateDoiMetrics(
+  auditLogs: InventoryAuditEntry[],
+  selectedWarehouseId: string | undefined,
+  totalOnHandUnits: number
+): DoiMetricsResult {
+  const outboundEntries: InventoryAuditEntry[] = [];
+  let outboundPcs = 0;
+
+  for (const entry of auditLogs) {
+    if (
+      selectedWarehouseId &&
+      selectedWarehouseId !== "ALL" &&
+      entry.warehouseId !== selectedWarehouseId
+    ) {
+      continue;
+    }
+
+    const isOutbound =
+      entry.type === "STOCK_OUT" ||
+      entry.type === "DAMAGE" ||
+      entry.type === "TRANSFER_OUT" ||
+      (entry.type === "CYCLE_COUNT" && Number(entry.deltaPcs || 0) < 0);
+
+    if (!isOutbound) continue;
+
+    const movedPcs = Math.abs(Number(entry.deltaPcs || 0) || 0);
+    if (movedPcs <= 0) continue;
+
+    outboundEntries.push(entry);
+    outboundPcs += movedPcs;
+  }
+
+  if (outboundPcs <= 0 || outboundEntries.length === 0) {
+    return {
+      formattedDays: "—",
+      dailyBurnRate: 0,
+    };
+  }
+
+  const timestamps = outboundEntries
+    .map((e) => new Date(e.timestamp).getTime())
+    .filter((t) => Number.isFinite(t));
+
+  const minTs = timestamps.length > 0 ? Math.min(...timestamps) : Date.now();
+  const maxTs = timestamps.length > 0 ? Math.max(...timestamps) : Date.now();
+  const spanDays = Math.max(
+    1,
+    Math.ceil((maxTs - minTs) / (1000 * 60 * 60 * 24)) || 1
+  );
+
+  const dailyBurnRate = outboundPcs / spanDays;
+  const totalOnHand = Math.max(0, totalOnHandUnits || 0);
+  const daysRemaining = dailyBurnRate > 0 ? totalOnHand / dailyBurnRate : 0;
+
+  return {
+    formattedDays: `${Math.round(daysRemaining).toLocaleString()}d`,
+    dailyBurnRate,
+  };
+}
+
+export function calculateTurnoverMetrics(
+  auditLogs: InventoryAuditEntry[],
+  items: InventoryItemRecord[],
+  selectedWarehouseId: string | undefined,
+  totalStockValue: number
+): TurnoverMetricsResult {
+  const itemById = new Map<string, InventoryItemRecord>();
+  const itemBySku = new Map<string, InventoryItemRecord>();
+  for (const it of items) {
+    itemById.set(it.id, it);
+    if (it.sku) itemBySku.set(it.sku.toLowerCase(), it);
+  }
+
+  let outboundPcs = 0;
+  let outboundCostValue = 0;
+
+  for (const entry of auditLogs) {
+    if (
+      selectedWarehouseId &&
+      selectedWarehouseId !== "ALL" &&
+      entry.warehouseId !== selectedWarehouseId
+    ) {
+      continue;
+    }
+
+    const isOutbound =
+      entry.type === "STOCK_OUT" ||
+      entry.type === "DAMAGE" ||
+      entry.type === "TRANSFER_OUT" ||
+      (entry.type === "CYCLE_COUNT" && Number(entry.deltaPcs || 0) < 0);
+
+    if (!isOutbound) continue;
+
+    const movedPcs = Math.abs(Number(entry.deltaPcs || 0) || 0);
+    if (movedPcs <= 0) continue;
+
+    const matchedItem =
+      itemById.get(entry.itemId) ||
+      itemBySku.get((entry.sku || "").toLowerCase());
+    const perPcCost = matchedItem ? getPerPieceCost(matchedItem) : 0;
+
+    outboundPcs += movedPcs;
+    outboundCostValue += movedPcs * perPcCost;
+  }
+
+  const baseValuation = Math.max(0, totalStockValue || 0);
+  const ratio =
+    baseValuation > 0 && outboundCostValue > 0
+      ? outboundCostValue / baseValuation
+      : 0;
+
+  return {
+    ratio,
+    formattedRatio: ratio > 0 ? `${ratio.toFixed(2)}x` : "0.00x",
+    outboundPcs,
+    outboundCostValue: Math.round(outboundCostValue),
+  };
+}
+
+export function computePackPreviewPcs(
+  subUnitQtyRaw: string,
+  innerQtyRaw: string
+): number {
+  const subQty = Number(subUnitQtyRaw || 0);
+  const innQty = Number(innerQtyRaw || 0);
+  if (subQty > 0 && innQty > 0) {
+    return Math.round(subQty * innQty);
+  }
+  return 0;
+}
+
+export function computeTransferPreviewPcs(
+  item: InventoryItemRecord | null,
+  cartonsRaw: string,
+  subUnitsRaw: string,
+  loosePcsRaw: string
+): number {
+  if (!item) return 0;
+  const b = getItemUnitBreakdown(item, 0);
+  const cartons = Math.max(0, Number(cartonsRaw || 0) || 0);
+  const subUnits = Math.max(0, Number(subUnitsRaw || 0) || 0);
+  const loose = Math.max(0, Number(loosePcsRaw || 0) || 0);
+  return (
+    cartons * b.subUnitQtyPerMaster * b.innerPcsPerSubUnit +
+    subUnits * b.innerPcsPerSubUnit +
+    loose
+  );
+}
+
+export function computeTransferMaxFillUnits(
+  item: InventoryItemRecord,
+  availablePcs: number
+): { cartons: string; subUnits: string; loosePcs: string } {
+  const b = getItemUnitBreakdown(item, 0);
+  let rem = Math.max(0, availablePcs);
+
+  if (b.totalPcsPerMaster > 0) {
+    const ctn = Math.floor(rem / b.totalPcsPerMaster);
+    rem = Math.round((rem - ctn * b.totalPcsPerMaster) * 10000) / 10000;
+    const sub =
+      b.innerPcsPerSubUnit > 0 ? Math.floor(rem / b.innerPcsPerSubUnit) : 0;
+    rem =
+      b.innerPcsPerSubUnit > 0
+        ? Math.round((rem - sub * b.innerPcsPerSubUnit) * 10000) / 10000
+        : rem;
+
+    return {
+      cartons: ctn > 0 ? String(ctn) : "",
+      subUnits: sub > 0 ? String(sub) : "",
+      loosePcs: rem > 0 ? formatCleanNumber(rem) : "",
+    };
+  }
+
+  if (b.innerPcsPerSubUnit > 0) {
+    const sub = Math.floor(rem / b.innerPcsPerSubUnit);
+    rem = Math.round((rem - sub * b.innerPcsPerSubUnit) * 10000) / 10000;
+    return {
+      cartons: "",
+      subUnits: sub > 0 ? String(sub) : "",
+      loosePcs: rem > 0 ? formatCleanNumber(rem) : "",
+    };
+  }
+
+  return {
+    cartons: "",
+    subUnits: "",
+    loosePcs: formatCleanNumber(rem),
+  };
+}
+
+export function computeAdjustDeltaPreviewPcs(params: {
+  item: InventoryItemRecord | null;
+  warehouseId: string;
+  mode: InventoryAdjustmentType;
+  exactCountPcsRaw: string;
+  cartonDeltaRaw: string;
+  subUnitDeltaRaw: string;
+  loosePcsDeltaRaw: string;
+}): number {
+  const {
+    item,
+    warehouseId,
+    mode,
+    exactCountPcsRaw,
+    cartonDeltaRaw,
+    subUnitDeltaRaw,
+    loosePcsDeltaRaw,
+  } = params;
+  if (!item) return 0;
+
+  const currentWhQty = getItemTotalStock(item, warehouseId);
+
+  if (mode === "CYCLE_COUNT") {
+    if (exactCountPcsRaw.trim() === "") return 0;
+    const exact = Math.max(0, Number(exactCountPcsRaw) || 0);
+    return exact - currentWhQty;
+  }
+
+  const breakdown = getItemUnitBreakdown(item, 0);
+  const cartons = Math.max(0, Number(cartonDeltaRaw || 0) || 0);
+  const subUnits = Math.max(0, Number(subUnitDeltaRaw || 0) || 0);
+  const loose = Math.max(0, Number(loosePcsDeltaRaw || 0) || 0);
+  const total =
+    cartons * breakdown.subUnitQtyPerMaster * breakdown.innerPcsPerSubUnit +
+    subUnits * breakdown.innerPcsPerSubUnit +
+    loose;
+
+  return mode === "STOCK_OUT" || mode === "DAMAGE" ? -total : total;
+}
+
+export function importInventoryCsvText(params: {
+  csvText: string;
+  fileName: string;
+  settings: ErpSettingsState;
+  items: InventoryItemRecord[];
+  selectedWarehouseId?: string;
+  defaultWarehouseId: string;
+}): CsvImportResult {
+  const {
+    csvText,
+    fileName,
+    settings,
+    items,
+    selectedWarehouseId,
+    defaultWarehouseId,
+  } = params;
+
+  if (isPaidServiceLocked(settings)) {
+    return {
+      ok: false,
+      importedCount: 0,
+      skippedCount: 0,
+      error:
+        settings.paidService?.expiredBlockMessage ||
+        "Paid service is locked. Upgrade subscription to import CSV.",
+    };
+  }
+
+  const rows = parseCsvRows(csvText);
+  if (rows.length < 2) {
+    return {
+      ok: false,
+      importedCount: 0,
+      skippedCount: 0,
+      error: "CSV file is empty or has no data rows.",
+    };
+  }
+
+  const headers = rows[0].map((h) =>
+    h.toLowerCase().replace(/[^a-z0-9]/g, "")
+  );
+  const findCol = (...aliases: string[]) => {
+    for (const alias of aliases) {
+      const idx = headers.indexOf(
+        alias.toLowerCase().replace(/[^a-z0-9]/g, "")
+      );
+      if (idx !== -1) return idx;
+    }
+    return -1;
+  };
+
+  const idxNo = findCol("no", "itemno", "sku", "code", "itemcode");
+  const idxName = findCol(
+    "name",
+    "itemname",
+    "item",
+    "itempackspecs",
+    "product"
+  );
+  const idxUrdu = findCol("urduname", "urdu");
+  const idxCategory = findCol("category", "cat");
+  const idxBarcode = findCol("barcode", "ean");
+  const idxMasterUnit = findCol("masterunit", "master");
+  const idxSubUnit = findCol("subunit", "sub", "packtype");
+  const idxSubUnitQty = findCol("subunitqty", "subqty", "boxespercarton");
+  const idxInnerQty = findCol(
+    "innerqty",
+    "inner",
+    "pcsperbox",
+    "pcsperSubUnit",
+    "pcsperunit"
+  );
+  const idxCost = findCol("costprice", "subunitcost", "cost", "rate", "price");
+  const idxReorder = findCol("reorderlevel", "reorder", "minstock");
+  const idxCartons = findCol(
+    "carton",
+    "cartons",
+    "masterunits",
+    "openingcartons"
+  );
+  const idxSubStock = findCol("subunitstock", "subunits", "boxes");
+  const idxTotalPcs = findCol(
+    "totalpcs",
+    "stockpcs",
+    "stock",
+    "qty",
+    "quantity"
+  );
+
+  let workingItems = [...items];
+  const appendedLogs: InventoryAuditEntry[] = [];
+  let importedCount = 0;
+  let skippedCount = 0;
+
+  for (let r = 1; r < rows.length; r++) {
+    const row = rows[r];
+    const cell = (idx: number) => (idx >= 0 ? row[idx] || "" : "");
+
+    const rawSku = cell(idxNo).trim();
+    let rawName = cell(idxName).trim();
+    if (!rawName && !rawSku) {
+      skippedCount++;
+      continue;
+    }
+
+    const existingMatch = workingItems.find(
+      (it) =>
+        it.isActive !== false &&
+        ((rawSku &&
+          (it.sku.toLowerCase() === rawSku.toLowerCase() ||
+            it.id.toLowerCase() === rawSku.toLowerCase())) ||
+          (rawName && it.name.toLowerCase() === rawName.toLowerCase()))
+    );
+
+    const parsedPackFromText = parsePackSpecFromCombinedText(rawName);
+    if (rawName.includes("\n")) {
+      rawName = rawName.split("\n")[0].trim();
+    }
+
+    const resolvedName = rawName || existingMatch?.name || "";
+    if (!resolvedName) {
+      skippedCount++;
+      continue;
+    }
+
+    const resolvedMasterUnit =
+      cell(idxMasterUnit) ||
+      parsedPackFromText.masterUnit ||
+      existingMatch?.masterUnit ||
+      "Carton";
+    const resolvedSubUnit =
+      cell(idxSubUnit) ||
+      parsedPackFromText.subUnit ||
+      existingMatch?.subUnit ||
+      existingMatch?.packType ||
+      "Box";
+    const resolvedSubUnitQty =
+      parseNumericCell(cell(idxSubUnitQty)) ||
+      parsedPackFromText.subUnitQty ||
+      existingMatch?.subUnitQty ||
+      1;
+    const resolvedInnerQty =
+      parseNumericCell(cell(idxInnerQty)) ||
+      parsedPackFromText.innerQty ||
+      existingMatch?.innerQty ||
+      1;
+    const resolvedCost =
+      parseNumericCell(cell(idxCost)) || existingMatch?.costPrice || 0;
+    const resolvedReorder =
+      cell(idxReorder).trim() !== ""
+        ? Math.max(0, parseNumericCell(cell(idxReorder)))
+        : existingMatch?.reorderLevel ?? 10;
+
+    const ctnQty = Math.max(0, parseNumericCell(cell(idxCartons)));
+    const subQty = Math.max(0, parseNumericCell(cell(idxSubStock)));
+    const directPcs = Math.max(0, parseNumericCell(cell(idxTotalPcs)));
+
+    const pcsFromUnits =
+      ctnQty * resolvedSubUnitQty * resolvedInnerQty +
+      subQty * resolvedInnerQty;
+    const totalImportedPcs = directPcs > 0 ? directPcs : pcsFromUnits;
+
+    const targetWh =
+      selectedWarehouseId && selectedWarehouseId !== "ALL"
+        ? selectedWarehouseId
+        : defaultWarehouseId;
+
+    const upsertRes = upsertInventoryItem(settings, workingItems, {
+      id: existingMatch?.id,
+      sku:
+        existingMatch?.sku ||
+        rawSku ||
+        getNextAvailableItemNumber(workingItems),
+      barcode: cell(idxBarcode) || existingMatch?.barcode || "",
+      name: resolvedName,
+      urduName: cell(idxUrdu) || existingMatch?.urduName || "",
+      category: cell(idxCategory) || existingMatch?.category || "General",
+      unit: "pcs",
+      packType: resolvedSubUnit,
+      masterUnit: resolvedMasterUnit,
+      subUnit: resolvedSubUnit,
+      subUnitQty: resolvedSubUnitQty,
+      innerQty: resolvedInnerQty,
+      costPrice: resolvedCost,
+      salePrice: existingMatch?.salePrice ?? 0,
+      reorderLevel: resolvedReorder,
+      warehouseId: targetWh,
+      initialQty: 0,
+      initialQtyUnitMode: "pcs",
+    });
+
+    if (!upsertRes.ok || !upsertRes.nextItems) {
+      skippedCount++;
+      continue;
+    }
+
+    workingItems = upsertRes.nextItems;
+    if (upsertRes.auditEntries?.length) {
+      appendedLogs.push(...upsertRes.auditEntries);
+    }
+
+    const savedItem = workingItems.find(
+      (it) =>
+        it.name.toLowerCase() === resolvedName.toLowerCase() ||
+        (rawSku && it.sku.toLowerCase() === rawSku.toLowerCase())
+    );
+
+    if (savedItem && totalImportedPcs > 0) {
+      const adjustRes = adjustItemStockWithUnits(settings, workingItems, {
+        itemId: savedItem.id,
+        warehouseId: targetWh,
+        adjustmentType: "STOCK_IN",
+        cartonQty: 0,
+        subUnitQty: 0,
+        loosePcsQty: totalImportedPcs,
+        reason: `CSV Import (${fileName})`,
+      });
+
+      if (adjustRes.ok && adjustRes.nextItems) {
+        workingItems = adjustRes.nextItems;
+        if (adjustRes.auditEntries?.length) {
+          appendedLogs.push(...adjustRes.auditEntries);
+        }
+      }
+    }
+
+    importedCount++;
+  }
+
+  if (importedCount === 0) {
+    return {
+      ok: false,
+      importedCount: 0,
+      skippedCount,
+      error: "No valid item rows found in CSV file.",
+    };
+  }
+
+  return {
+    ok: true,
+    nextItems: workingItems,
+    appendedLogs,
+    importedCount,
+    skippedCount,
   };
 }
 
@@ -556,7 +1315,7 @@ export function filterInventoryItems(
       return (a.category || "").localeCompare(b.category || "") * dir;
     }
     if (sortBy === "costPrice") {
-      return ((a.costPrice || 0) - (b.costPrice || 0)) * dir;
+      return (getPerPieceCost(a) - getPerPieceCost(b)) * dir;
     }
     if (sortBy === "stock") {
       return (
@@ -565,8 +1324,14 @@ export function filterInventoryItems(
       );
     }
     if (sortBy === "valuation") {
-      const valA = getItemTotalStock(a, selectedWh) * (a.costPrice || 0);
-      const valB = getItemTotalStock(b, selectedWh) * (b.costPrice || 0);
+      const valA = calculateItemStockValuation(
+        a,
+        getItemTotalStock(a, selectedWh)
+      );
+      const valB = calculateItemStockValuation(
+        b,
+        getItemTotalStock(b, selectedWh)
+      );
       return (valA - valB) * dir;
     }
     return 0;
@@ -1192,7 +1957,8 @@ export function buildInventoryCsv(
     "Sub Unit Qty",
     "Inner Qty",
     "Pcs Per Master",
-    "Cost Price (PKR)",
+    "Sub Unit Cost (PKR)",
+    "Per Pc Cost (PKR)",
     "Reorder Level (Pcs)",
     "Total Pcs",
     "Cartons in Stock",
@@ -1212,7 +1978,8 @@ export function buildInventoryCsv(
   const rows = items.map((item) => {
     const totalPcs = getItemTotalStock(item, selectedWarehouseId);
     const b = getItemUnitBreakdown(item, totalPcs);
-    const valuation = roundCurrency(totalPcs * (item.costPrice || 0));
+    const perPcCost = getPerPieceCost(item);
+    const valuation = calculateItemStockValuation(item, totalPcs);
 
     return [
       item.sku,
@@ -1226,6 +1993,7 @@ export function buildInventoryCsv(
       item.innerQty || 0,
       b.totalPcsPerMaster,
       item.costPrice || 0,
+      perPcCost,
       item.reorderLevel || 0,
       totalPcs,
       formatCleanNumber(b.masterUnitsInStock),

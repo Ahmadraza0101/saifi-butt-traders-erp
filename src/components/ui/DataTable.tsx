@@ -7,6 +7,7 @@ export interface DataTableColumn<T> {
   key: string;
   header: string;
   align?: "left" | "center" | "right";
+  widthClass?: string;
   render: (row: T, rowIndex: number) => React.ReactNode;
 }
 
@@ -18,7 +19,9 @@ export interface DataTableProps<T> {
   selectedRowKey?: string | null;
   onRowClick?: (row: T, rowIndex: number) => void;
   zebra?: boolean;
+  compact?: boolean;
   maxHeightClass?: string;
+  footer?: React.ReactNode;
 }
 
 export function DataTable<T>({
@@ -29,7 +32,9 @@ export function DataTable<T>({
   selectedRowKey = null,
   onRowClick,
   zebra = true,
-  maxHeightClass = "max-h-[520px]",
+  compact = true,
+  maxHeightClass = "max-h-none",
+  footer,
 }: DataTableProps<T>) {
   const [hoveredRowKey, setHoveredRowKey] = useState<string | null>(null);
 
@@ -39,35 +44,52 @@ export function DataTable<T>({
     right: "text-right",
   };
 
+  const hasExplicitHeight =
+    maxHeightClass &&
+    maxHeightClass !== "max-h-none" &&
+    !maxHeightClass.includes("overflow-visible");
+
+  const containerOverflowClass = hasExplicitHeight
+    ? "overflow-auto"
+    : "overflow-x-auto overflow-y-visible";
+
+  const headerPaddingClass = compact ? "px-2 py-1.5" : "px-3 py-2";
+  const cellPaddingClass = compact ? "px-2 py-1.5" : "px-3 py-2";
+
   return (
     <div
       style={{
         backgroundColor: "var(--sbt-card-bg)",
         borderColor: "var(--sbt-border)",
         borderRadius: "var(--sbt-card-radius)",
-        boxShadow: "0 8px 24px rgba(0, 0, 0, 0.14)",
+        boxShadow:
+          "0 4px 16px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.08)",
       }}
-      className={`w-full ${maxHeightClass} overflow-auto border relative`}
+      className={`w-full ${maxHeightClass} ${containerOverflowClass} border relative`}
     >
       <table className="w-full border-collapse text-xs tabular-nums">
         <thead>
           <tr
             style={{
-              backgroundColor: "var(--sbt-subtle-bg)",
-              borderBottom: "1px solid var(--sbt-border)",
+              backgroundColor:
+                "color-mix(in srgb, var(--sbt-subtle-bg) 92%, var(--sbt-card-bg))",
               color: "var(--sbt-text-muted)",
             }}
             className="sticky top-0 z-10"
           >
-            {columns.map((col) => (
+            {columns.map((col, colIdx) => (
               <th
                 key={col.key}
                 style={{
                   borderBottom: "1px solid var(--sbt-border)",
+                  borderRight:
+                    colIdx < columns.length - 1
+                      ? "1px solid color-mix(in srgb, var(--sbt-border) 45%, transparent)"
+                      : undefined,
                 }}
-                className={`px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wider whitespace-nowrap ${
-                  alignClass[col.align ?? "center"]
-                }`}
+                className={`${headerPaddingClass} text-[10px] font-bold uppercase tracking-wider whitespace-nowrap select-none ${
+                  col.widthClass ?? ""
+                } ${alignClass[col.align ?? "center"]}`}
               >
                 {col.header}
               </th>
@@ -84,10 +106,18 @@ export function DataTable<T>({
                 className="px-4 py-10 text-center text-xs"
               >
                 <div className="inline-flex flex-col items-center gap-1.5">
-                  <Inbox
-                    style={{ color: "var(--sbt-primary)" }}
-                    className="h-4 w-4 opacity-85"
-                  />
+                  <div
+                    style={{
+                      backgroundColor: "var(--sbt-subtle-bg)",
+                      border: "1px solid var(--sbt-border)",
+                    }}
+                    className="h-8 w-8 rounded-full inline-flex items-center justify-center"
+                  >
+                    <Inbox
+                      style={{ color: "var(--sbt-primary)" }}
+                      className="h-4 w-4 opacity-90"
+                    />
+                  </div>
                   <span className="font-medium">{emptyMessage}</span>
                 </div>
               </td>
@@ -99,6 +129,7 @@ export function DataTable<T>({
                 selectedRowKey !== null && rowKey === selectedRowKey;
               const isHovered = hoveredRowKey === rowKey;
               const isZebraEven = zebra && idx % 2 === 1;
+              const isLastRow = idx === data.length - 1;
 
               return (
                 <tr
@@ -110,34 +141,42 @@ export function DataTable<T>({
                   onClick={onRowClick ? () => onRowClick(row, idx) : undefined}
                   style={{
                     backgroundColor: isSelected
-                      ? "color-mix(in srgb, var(--sbt-primary) 16%, var(--sbt-card-bg))"
+                      ? "color-mix(in srgb, var(--sbt-primary) 15%, var(--sbt-card-bg))"
                       : isHovered
-                        ? "color-mix(in srgb, var(--sbt-primary) 8%, var(--sbt-subtle-bg))"
+                        ? "color-mix(in srgb, var(--sbt-primary) 7%, var(--sbt-subtle-bg))"
                         : isZebraEven
-                          ? "var(--sbt-subtle-bg)"
+                          ? "color-mix(in srgb, var(--sbt-subtle-bg) 68%, var(--sbt-card-bg))"
                           : "var(--sbt-card-bg)",
-                    borderBottom: "1px solid var(--sbt-border)",
+                    borderBottom: isLastRow
+                      ? footer
+                        ? "1px solid var(--sbt-border)"
+                        : "none"
+                      : "1px solid color-mix(in srgb, var(--sbt-border) 75%, transparent)",
                     boxShadow: isSelected
                       ? "inset 3px 0 0 var(--sbt-primary)"
                       : isHovered
-                        ? "inset 2px 0 0 color-mix(in srgb, var(--sbt-primary) 70%, transparent)"
+                        ? "inset 2px 0 0 color-mix(in srgb, var(--sbt-primary) 65%, transparent)"
                         : "none",
                   }}
-                  className={`last:border-b-0 transition-colors duration-150 ${
+                  className={`transition-colors duration-150 ${
                     onRowClick ? "cursor-pointer" : ""
                   }`}
                 >
-                  {columns.map((col) => (
+                  {columns.map((col, colIdx) => (
                     <td
                       key={col.key}
                       style={{
                         color: isSelected
                           ? "var(--sbt-text-main)"
                           : undefined,
+                        borderRight:
+                          colIdx < columns.length - 1
+                            ? "1px solid color-mix(in srgb, var(--sbt-border) 30%, transparent)"
+                            : undefined,
                       }}
-                      className={`px-3.5 py-2.5 align-middle font-medium ${
-                        alignClass[col.align ?? "center"]
-                      }`}
+                      className={`${cellPaddingClass} align-middle font-medium ${
+                        col.widthClass ?? ""
+                      } ${alignClass[col.align ?? "center"]}`}
                     >
                       {col.render(row, idx)}
                     </td>
@@ -147,6 +186,19 @@ export function DataTable<T>({
             })
           )}
         </tbody>
+
+        {footer && (
+          <tfoot
+            style={{
+              backgroundColor:
+                "color-mix(in srgb, var(--sbt-subtle-bg) 90%, var(--sbt-card-bg))",
+              borderTop: "1px solid var(--sbt-border)",
+              color: "var(--sbt-text-main)",
+            }}
+          >
+            {footer}
+          </tfoot>
+        )}
       </table>
     </div>
   );

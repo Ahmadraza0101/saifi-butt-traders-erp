@@ -10,18 +10,18 @@ import {
   Check,
   ChevronDown,
   ClipboardList,
+  Clock,
   Coins,
   Download,
-  Eye,
   Filter,
   History,
-  Layers,
   Lock,
   Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
@@ -38,11 +38,24 @@ import {
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
 import { ErpSettingsState } from "@/types/erp.types";
 import {
+  ADJUSTMENT_MODE_OPTIONS,
   adjustItemStockWithUnits,
+  appendAuditLogEntries,
+  AUDIT_TYPE_OPTIONS,
+  type AuditMovementFilter,
+  blockNonPositiveNumericKeys,
   buildAuditLedgerCsv,
   buildInventoryCsv,
+  calculateDoiMetrics,
   calculateInventorySummary,
+  calculateItemStockValuation,
+  calculateTurnoverMetrics,
+  computeAdjustDeltaPreviewPcs,
+  computePackPreviewPcs,
+  computeTransferMaxFillUnits,
+  computeTransferPreviewPcs,
   deleteInventoryItem,
+  filterAuditLogEntries,
   filterInventoryItems,
   formatCleanNumber,
   formatHierarchicalStockLabel,
@@ -51,14 +64,21 @@ import {
   getItemTotalStock,
   getItemUnitBreakdown,
   getNextAvailableItemNumber,
+  getPerPieceCost,
   getUniqueInventoryCategories,
-  InventoryAdjustmentType,
-  InventoryAuditEntry,
-  InventoryAuditMovementType,
-  InventoryItemRecord,
-  InventorySortDirection,
-  InventorySortField,
-  InventoryStockFilterMode,
+  importInventoryCsvText,
+  type InventoryAdjustmentType,
+  type InventoryAuditEntry,
+  type InventoryItemRecord,
+  type InventorySortDirection,
+  type InventorySortField,
+  type InventoryStockFilterMode,
+  loadInitialAuditLogs,
+  MASTER_UNIT_OPTIONS,
+  sanitizeNonNegativeInput,
+  saveAuditLogsToStorage,
+  SORT_OPTIONS,
+  SUB_UNIT_OPTIONS,
   transferItemStockBetweenWarehouses,
   upsertInventoryItem,
 } from "./Inventory.logic";
@@ -79,9 +99,6 @@ interface InventoryTableRow {
 
 type ActiveToolDrawer = "NONE" | "ADD_ITEM" | "ADJUST" | "TRANSFER" | "FILTER";
 type ActiveMainTab = "CATALOG" | "AUDIT_LOG";
-type AuditMovementFilter = "ALL" | InventoryAuditMovementType;
-
-const AUDIT_STORAGE_KEY = "sbt_inventory_audit_log_v1";
 
 const INPUT_CLASS =
   "tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none";
@@ -91,83 +108,6 @@ const PANEL_STYLE: React.CSSProperties = {
   border: "1px solid var(--sbt-border)",
   borderRadius: "var(--sbt-card-radius)",
 };
-
-function blockNonPositiveNumericKeys(
-  e: React.KeyboardEvent<HTMLInputElement>,
-  allowDecimal = false
-) {
-  const blocked = allowDecimal ? ["-", "+", "e", "E"] : ["-", "+", ".", "e", "E"];
-  if (blocked.includes(e.key)) {
-    e.preventDefault();
-  }
-}
-
-function sanitizeNonNegativeInput(raw: string, allowDecimal = false): string {
-  if (raw === "") return "";
-  if (!allowDecimal) {
-    const cleaned = raw.replace(/[^0-9]/g, "");
-    if (!cleaned) return "";
-    const num = Number(cleaned);
-    return Number.isFinite(num) && num >= 0 ? cleaned : "";
-  }
-
-  const stripped = raw.replace(/[^0-9.]/g, "");
-  if (!stripped) return "";
-  const firstDotIndex = stripped.indexOf(".");
-  const normalized =
-    firstDotIndex === -1
-      ? stripped
-      : stripped.slice(0, firstDotIndex + 1) +
-        stripped.slice(firstDotIndex + 1).replace(/\./g, "");
-
-  if (normalized === ".") return "0.";
-  const num = Number(normalized);
-  if (!Number.isFinite(num) || num < 0) return "";
-  return normalized;
-}
-
-const MASTER_UNIT_OPTIONS: SelectOptionItem[] = [
-  { value: "Carton", label: "Carton" },
-  { value: "Sack", label: "Sack" },
-  { value: "Bundle", label: "Bundle" },
-];
-
-const SUB_UNIT_OPTIONS: SelectOptionItem[] = [
-  { value: "Box", label: "Box" },
-  { value: "Dozen", label: "Dozen" },
-  { value: "Jar", label: "Jar" },
-  { value: "Pack", label: "Pack" },
-  { value: "Sack", label: "Sack" },
-];
-
-const ADJUSTMENT_MODE_OPTIONS: SelectOptionItem[] = [
-  { value: "STOCK_IN", label: "Stock In (+)" },
-  { value: "STOCK_OUT", label: "Stock Out (-)" },
-  { value: "DAMAGE", label: "Damage / Expiry" },
-  { value: "CYCLE_COUNT", label: "Physical Count" },
-];
-
-const SORT_OPTIONS: SelectOptionItem[] = [
-  { value: "sku:asc", label: "Sort: Item No (01 → 99)" },
-  { value: "name:asc", label: "Sort: Name (A → Z)" },
-  { value: "stock:desc", label: "Sort: Highest Stock First" },
-  { value: "stock:asc", label: "Sort: Lowest Stock First" },
-  { value: "valuation:desc", label: "Sort: Highest Value First" },
-  { value: "costPrice:desc", label: "Sort: Highest Cost First" },
-];
-
-const AUDIT_TYPE_OPTIONS: SelectOptionItem[] = [
-  { value: "ALL", label: "All Movements" },
-  { value: "STOCK_IN", label: "Stock In (+)" },
-  { value: "STOCK_OUT", label: "Stock Out (-)" },
-  { value: "TRANSFER_OUT", label: "Transfer Out" },
-  { value: "TRANSFER_IN", label: "Transfer In" },
-  { value: "DAMAGE", label: "Damage / Write-off" },
-  { value: "CYCLE_COUNT", label: "Physical Count" },
-  { value: "OPENING", label: "Opening Stock" },
-  { value: "ITEM_UPDATED", label: "Item Updated" },
-  { value: "ITEM_DELETED", label: "Item Deleted" },
-];
 
 export const InventoryUi: React.FC<InventoryUiProps> = ({
   settings,
@@ -182,24 +122,9 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       : getItemsFromSettings(settings)
   );
 
-  const [auditLogs, setAuditLogs] = useState<InventoryAuditEntry[]>(() => {
-    const settingsLogs = (
-      settings as ErpSettingsState & {
-        inventoryAuditLog?: InventoryAuditEntry[];
-      }
-    ).inventoryAuditLog;
-    if (Array.isArray(settingsLogs) && settingsLogs.length > 0) {
-      return settingsLogs;
-    }
-    if (typeof window === "undefined") return [];
-    try {
-      const raw = window.localStorage.getItem(AUDIT_STORAGE_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
+  const [auditLogs, setAuditLogs] = useState<InventoryAuditEntry[]>(() =>
+    loadInitialAuditLogs(settings)
+  );
 
   useEffect(() => {
     if (externalItems) {
@@ -211,25 +136,21 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     (next: InventoryAuditEntry[]) => {
       setAuditLogs(next);
       onAuditLogsChange?.(next);
-      if (typeof window !== "undefined") {
-        try {
-          window.localStorage.setItem(AUDIT_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // ignore storage quota errors
-        }
-      }
+      saveAuditLogsToStorage(next);
     },
     [onAuditLogsChange]
   );
 
   const appendAuditLogs = (entries?: InventoryAuditEntry[]) => {
-    if (!entries || entries.length === 0) return;
-    const next = [...entries, ...auditLogs].slice(0, 300);
-    persistAuditLogs(next);
+    const merged = appendAuditLogEntries(auditLogs, entries);
+    if (merged !== auditLogs) {
+      persistAuditLogs(merged);
+    }
   };
 
   const items = externalItems ?? localItems;
   const locked = isPaidServiceLocked(settings);
+  const csvFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const warehouses = useMemo(() => {
     const list = Array.isArray(settings.warehouses) ? settings.warehouses : [];
@@ -259,13 +180,11 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     undefined
   );
 
-  // Audit Ledger filter state
   const [auditTypeFilter, setAuditTypeFilter] =
     useState<AuditMovementFilter>("ALL");
   const [auditWhFilter, setAuditWhFilter] = useState<string>("ALL");
   const [confirmClearAuditOpen, setConfirmClearAuditOpen] = useState(false);
 
-  // Add / Edit Item fields
   const [name, setName] = useState("");
   const [urduName, setUrduName] = useState("");
   const [category, setCategory] = useState("");
@@ -278,14 +197,12 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   const [reorderLevel, setReorderLevel] = useState("10");
   const [openingCartons, setOpeningCartons] = useState("");
 
-  // Filter & Sort fields
   const [filterSearch, setFilterSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("ALL");
   const [stockFilter, setStockFilter] =
     useState<InventoryStockFilterMode>("ALL");
   const [sortOption, setSortOption] = useState("sku:asc");
 
-  // Update Stock fields
   const [adjustSearch, setAdjustSearch] = useState("");
   const [adjustItemId, setAdjustItemId] = useState("");
   const [adjustDropdownOpen, setAdjustDropdownOpen] = useState(false);
@@ -306,7 +223,6 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   const [adjustExactCountPcs, setAdjustExactCountPcs] = useState("");
   const [adjustReason, setAdjustReason] = useState("");
 
-  // Warehouse Transfer fields
   const [transferSearch, setTransferSearch] = useState("");
   const [transferItemId, setTransferItemId] = useState("");
   const [transferFromWhId, setTransferFromWhId] = useState(defaultWhId);
@@ -319,8 +235,6 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   const [transferLoosePcs, setTransferLoosePcs] = useState("");
   const [transferReason, setTransferReason] = useState("");
 
-  // Row selection, Live Inspector Modal & Delete Confirmation
-  const [activeRowId, setActiveRowId] = useState<string | null>(null);
   const [inspectedItemId, setInspectedItemId] = useState<string | null>(null);
   const [pendingDeleteItem, setPendingDeleteItem] =
     useState<InventoryItemRecord | null>(null);
@@ -400,7 +314,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
 
   useEffect(() => {
     if (!feedback) return;
-    const timer = setTimeout(() => setFeedback(null), 2800);
+    const timer = setTimeout(() => setFeedback(null), 3200);
     return () => clearTimeout(timer);
   }, [feedback]);
 
@@ -483,6 +397,23 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     [items, selectedWarehouseId]
   );
 
+  const doiMetrics = useMemo(
+    () =>
+      calculateDoiMetrics(auditLogs, selectedWarehouseId, summary.totalUnits),
+    [auditLogs, selectedWarehouseId, summary.totalUnits]
+  );
+
+  const turnoverMetrics = useMemo(
+    () =>
+      calculateTurnoverMetrics(
+        auditLogs,
+        items,
+        selectedWarehouseId,
+        summary.totalStockValue
+      ),
+    [auditLogs, items, selectedWarehouseId, summary.totalStockValue]
+  );
+
   const [sortBy, sortDir] = useMemo(() => {
     const [field, dir] = sortOption.split(":");
     return [
@@ -512,17 +443,14 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     ]
   );
 
-  const filteredAuditLogs = useMemo(() => {
-    return auditLogs.filter((entry) => {
-      if (auditTypeFilter !== "ALL" && entry.type !== auditTypeFilter) {
-        return false;
-      }
-      if (auditWhFilter !== "ALL" && entry.warehouseId !== auditWhFilter) {
-        return false;
-      }
-      return true;
-    });
-  }, [auditLogs, auditTypeFilter, auditWhFilter]);
+  const filteredAuditLogs = useMemo(
+    () =>
+      filterAuditLogEntries(auditLogs, {
+        type: auditTypeFilter,
+        warehouseId: auditWhFilter,
+      }),
+    [auditLogs, auditTypeFilter, auditWhFilter]
+  );
 
   const indexedItems = useMemo(
     () =>
@@ -570,57 +498,31 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     return `Base unit: ${selectedTransferItem.unit || "pcs"}`;
   }, [selectedTransferItem]);
 
-  const previewTransferPcs = useMemo(() => {
-    if (!selectedTransferItem) return 0;
-    const b = getItemUnitBreakdown(selectedTransferItem, 0);
-    const cartons = Math.max(0, Number(transferCartons || 0) || 0);
-    const subUnits = Math.max(0, Number(transferSubUnits || 0) || 0);
-    const loose = Math.max(0, Number(transferLoosePcs || 0) || 0);
-    return (
-      cartons * b.subUnitQtyPerMaster * b.innerPcsPerSubUnit +
-      subUnits * b.innerPcsPerSubUnit +
-      loose
-    );
-  }, [
-    selectedTransferItem,
-    transferCartons,
-    transferSubUnits,
-    transferLoosePcs,
-  ]);
+  const previewTransferPcs = useMemo(
+    () =>
+      computeTransferPreviewPcs(
+        selectedTransferItem,
+        transferCartons,
+        transferSubUnits,
+        transferLoosePcs
+      ),
+    [
+      selectedTransferItem,
+      transferCartons,
+      transferSubUnits,
+      transferLoosePcs,
+    ]
+  );
 
   const handleFillMaxTransferStock = () => {
     if (!selectedTransferItem || transferSourceAvailablePcs <= 0) return;
-    const b = getItemUnitBreakdown(selectedTransferItem, 0);
-    let rem = transferSourceAvailablePcs;
-
-    if (b.totalPcsPerMaster > 0) {
-      const ctn = Math.floor(rem / b.totalPcsPerMaster);
-      rem = Math.round((rem - ctn * b.totalPcsPerMaster) * 10000) / 10000;
-      const sub =
-        b.innerPcsPerSubUnit > 0 ? Math.floor(rem / b.innerPcsPerSubUnit) : 0;
-      rem =
-        b.innerPcsPerSubUnit > 0
-          ? Math.round((rem - sub * b.innerPcsPerSubUnit) * 10000) / 10000
-          : rem;
-
-      setTransferCartons(ctn > 0 ? String(ctn) : "");
-      setTransferSubUnits(sub > 0 ? String(sub) : "");
-      setTransferLoosePcs(rem > 0 ? formatCleanNumber(rem) : "");
-      return;
-    }
-
-    if (b.innerPcsPerSubUnit > 0) {
-      const sub = Math.floor(rem / b.innerPcsPerSubUnit);
-      rem = Math.round((rem - sub * b.innerPcsPerSubUnit) * 10000) / 10000;
-      setTransferCartons("");
-      setTransferSubUnits(sub > 0 ? String(sub) : "");
-      setTransferLoosePcs(rem > 0 ? formatCleanNumber(rem) : "");
-      return;
-    }
-
-    setTransferCartons("");
-    setTransferSubUnits("");
-    setTransferLoosePcs(formatCleanNumber(rem));
+    const filled = computeTransferMaxFillUnits(
+      selectedTransferItem,
+      transferSourceAvailablePcs
+    );
+    setTransferCartons(filled.cartons);
+    setTransferSubUnits(filled.subUnits);
+    setTransferLoosePcs(filled.loosePcs);
   };
 
   const inventoryTableRows: InventoryTableRow[] = useMemo(
@@ -651,46 +553,32 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     [items, adjustItemId]
   );
 
-  const previewPackPcs = useMemo(() => {
-    const subQty = Number(subUnitQty || 0);
-    const innQty = Number(innerQty || 0);
-    if (subQty > 0 && innQty > 0) {
-      return Math.round(subQty * innQty);
-    }
-    return 0;
-  }, [subUnitQty, innerQty]);
+  const previewPackPcs = useMemo(
+    () => computePackPreviewPcs(subUnitQty, innerQty),
+    [subUnitQty, innerQty]
+  );
 
-  const previewAdjustDeltaPcs = useMemo(() => {
-    if (!selectedAdjustItem) return 0;
-    const currentWhQty = getItemTotalStock(selectedAdjustItem, adjustWhId);
-
-    if (adjustMode === "CYCLE_COUNT") {
-      if (adjustExactCountPcs.trim() === "") return 0;
-      const exact = Math.max(0, Number(adjustExactCountPcs) || 0);
-      return exact - currentWhQty;
-    }
-
-    const breakdown = getItemUnitBreakdown(selectedAdjustItem, 0);
-    const cartons = Math.max(0, Number(adjustCartonDelta || 0) || 0);
-    const subUnits = Math.max(0, Number(adjustSubUnitDelta || 0) || 0);
-    const loose = Math.max(0, Number(adjustLoosePcsDelta || 0) || 0);
-    const total =
-      cartons * breakdown.subUnitQtyPerMaster * breakdown.innerPcsPerSubUnit +
-      subUnits * breakdown.innerPcsPerSubUnit +
-      loose;
-
-    return adjustMode === "STOCK_OUT" || adjustMode === "DAMAGE"
-      ? -total
-      : total;
-  }, [
-    selectedAdjustItem,
-    adjustWhId,
-    adjustMode,
-    adjustExactCountPcs,
-    adjustCartonDelta,
-    adjustSubUnitDelta,
-    adjustLoosePcsDelta,
-  ]);
+  const previewAdjustDeltaPcs = useMemo(
+    () =>
+      computeAdjustDeltaPreviewPcs({
+        item: selectedAdjustItem,
+        warehouseId: adjustWhId,
+        mode: adjustMode,
+        exactCountPcsRaw: adjustExactCountPcs,
+        cartonDeltaRaw: adjustCartonDelta,
+        subUnitDeltaRaw: adjustSubUnitDelta,
+        loosePcsDeltaRaw: adjustLoosePcsDelta,
+      }),
+    [
+      selectedAdjustItem,
+      adjustWhId,
+      adjustMode,
+      adjustExactCountPcs,
+      adjustCartonDelta,
+      adjustSubUnitDelta,
+      adjustLoosePcsDelta,
+    ]
+  );
 
   const handleAdjustSearchChange = (val: string) => {
     setAdjustSearch(val);
@@ -950,9 +838,20 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     });
   };
 
-  const handleExportCsv = () => {
+  const triggerCsvDownload = (csv: string, fileName: string) => {
     if (typeof window === "undefined") return;
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
 
+  const handleExportCsv = () => {
     if (activeTab === "AUDIT_LOG") {
       if (filteredAuditLogs.length === 0) {
         setFeedback({
@@ -961,16 +860,10 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         });
         return;
       }
-      const csv = buildAuditLedgerCsv(filteredAuditLogs);
-      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `inventory-ledger-${new Date().toISOString().slice(0, 10)}.csv`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      triggerCsvDownload(
+        buildAuditLedgerCsv(filteredAuditLogs),
+        `inventory-ledger-${new Date().toISOString().slice(0, 10)}.csv`
+      );
       setFeedback({
         type: "success",
         message: `Exported ${filteredAuditLogs.length} ledger movements to CSV.`,
@@ -985,21 +878,61 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       });
       return;
     }
-    const csv = buildInventoryCsv(filteredItems, settings, selectedWarehouseId);
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `inventory-report-${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-
+    triggerCsvDownload(
+      buildInventoryCsv(filteredItems, settings, selectedWarehouseId),
+      `inventory-report-${new Date().toISOString().slice(0, 10)}.csv`
+    );
     setFeedback({
       type: "success",
       message: `Exported ${filteredItems.length} items to CSV.`,
     });
+  };
+
+  const handleImportCsvFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const imported = importInventoryCsvText({
+        csvText: text,
+        fileName: file.name,
+        settings,
+        items,
+        selectedWarehouseId,
+        defaultWarehouseId: defaultWhId,
+      });
+
+      if (!imported.ok || !imported.nextItems) {
+        setFeedback({
+          type: "error",
+          message: imported.error || "Failed to import CSV file.",
+        });
+        return;
+      }
+
+      resetAllFilters();
+      commitItems(imported.nextItems);
+      if (imported.appendedLogs?.length) {
+        appendAuditLogs(imported.appendedLogs);
+      }
+
+      setFeedback({
+        type: "success",
+        message:
+          imported.skippedCount > 0
+            ? `Imported ${imported.importedCount} items from CSV (${imported.skippedCount} rows skipped).`
+            : `Imported ${imported.importedCount} items & stock from CSV.`,
+      });
+    } catch {
+      setFeedback({
+        type: "error",
+        message: "Failed to read CSV file. Please check file format.",
+      });
+    }
   };
 
   const requestDeleteItem = useCallback(
@@ -1034,7 +967,6 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     commitItems(res.nextItems);
     appendAuditLogs(res.auditEntries);
 
-    if (activeRowId === target.id) setActiveRowId(null);
     if (inspectedItemId === target.id) setInspectedItemId(null);
     if (editingItemId === target.id) {
       resetFormFields();
@@ -1060,20 +992,21 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     () => [
       {
         key: "itemNo",
-        header: "Item No",
+        header: "No",
         align: "center",
+        widthClass: "w-14",
         render: ({ itemNo, item }) => (
-          <div>
+          <div className="leading-tight whitespace-nowrap">
             <div
               style={{ color: "var(--sbt-text-muted)" }}
-              className="font-mono font-semibold"
+              className="font-mono font-semibold text-xs"
             >
               {itemNo}
             </div>
             {item.barcode && (
               <div
                 style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[10px] font-mono opacity-80"
+                className="text-[10px] font-mono opacity-75"
               >
                 {item.barcode}
               </div>
@@ -1088,12 +1021,12 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         render: ({ item }) => {
           const b = getItemUnitBreakdown(item, 0);
           return (
-            <div>
-              <div className="font-semibold">{item.name}</div>
+            <div className="leading-tight">
+              <div className="font-semibold text-xs">{item.name}</div>
               {b.totalPcsPerMaster > 0 && (
                 <div
                   style={{ color: "var(--sbt-text-muted)" }}
-                  className="text-[10px]"
+                  className="text-[10px] mt-0.5 whitespace-nowrap"
                 >
                   1 {b.masterUnitLabel || "Master"} = {b.subUnitQtyPerMaster}{" "}
                   {b.subUnitLabel || "Sub"} ({b.totalPcsPerMaster} pcs)
@@ -1107,8 +1040,12 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         key: "urduName",
         header: "Urdu Name",
         align: "center",
+        widthClass: "w-24",
         render: ({ item }) => (
-          <span dir="rtl" className="font-urdu text-sm leading-relaxed">
+          <span
+            dir="rtl"
+            className="font-urdu text-[15px] leading-relaxed inline-block whitespace-nowrap"
+          >
             {item.urduName || "—"}
           </span>
         ),
@@ -1117,10 +1054,11 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         key: "category",
         header: "Category",
         align: "center",
+        widthClass: "w-24",
         render: ({ item }) => (
           <span
             style={{ color: "var(--sbt-text-muted)" }}
-            className="font-medium"
+            className="font-medium text-xs whitespace-nowrap"
           >
             {item.category || "—"}
           </span>
@@ -1130,12 +1068,17 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         key: "carton",
         header: "Carton",
         align: "center",
+        widthClass: "w-20",
         render: ({ item }) => {
           const totalPcs = getItemTotalStock(item, selectedWarehouseId);
           const breakdown = getItemUnitBreakdown(item, totalPcs);
           return (
-            <div>
-              <div className="font-semibold">
+            <div
+              className={`leading-tight whitespace-nowrap ${
+                breakdown.masterUnitsInStock <= 0 ? "opacity-60" : ""
+              }`}
+            >
+              <div className="font-semibold text-xs">
                 {formatCleanNumber(breakdown.masterUnitsInStock)}
               </div>
               {breakdown.masterUnitLabel && (
@@ -1154,12 +1097,17 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         key: "subUnit",
         header: "Sub Unit",
         align: "center",
+        widthClass: "w-20",
         render: ({ item }) => {
           const totalPcs = getItemTotalStock(item, selectedWarehouseId);
           const breakdown = getItemUnitBreakdown(item, totalPcs);
           return (
-            <div>
-              <div className="font-semibold">
+            <div
+              className={`leading-tight whitespace-nowrap ${
+                breakdown.subUnitsInStock <= 0 ? "opacity-60" : ""
+              }`}
+            >
+              <div className="font-semibold text-xs">
                 {formatCleanNumber(breakdown.subUnitsInStock)}
               </div>
               {breakdown.subUnitLabel && (
@@ -1176,118 +1124,138 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       },
       {
         key: "cost",
-        header: "Cost / Value",
+        header: "Sub Unit Cost",
         align: "center",
+        widthClass: "w-28",
         render: ({ item }) => {
-          const totalPcs = getItemTotalStock(item, selectedWarehouseId);
-          const valuation = Math.round(totalPcs * (item.costPrice || 0));
+          const perPc = getPerPieceCost(item);
           return (
-            <div>
-              <div>{(item.costPrice || 0).toLocaleString()} PKR</div>
-              <div
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[10px]"
-              >
-                Val: {valuation.toLocaleString()}
+            <div className="leading-tight whitespace-nowrap">
+              <div className="font-semibold text-xs tabular-nums">
+                {(item.costPrice || 0).toLocaleString()} PKR
               </div>
-            </div>
-          );
-        },
-      },
-      {
-        key: "totalPcs",
-        header: "Total Pcs & Status",
-        align: "center",
-        render: ({ item }) => {
-          const totalPcs = getItemTotalStock(item, selectedWarehouseId);
-          const isLow = totalPcs > 0 && totalPcs <= (item.reorderLevel || 0);
-          const isOut = totalPcs <= 0;
-          const isSelectedRow = activeRowId === item.id;
-
-          return (
-            <div className="flex flex-col items-center gap-1">
-              <div className="inline-flex items-center justify-center gap-1.5 font-bold">
-                <span
-                  style={{
-                    color: isOut
-                      ? "var(--sbt-danger)"
-                      : isLow
-                        ? "var(--sbt-warning, var(--sbt-text-main))"
-                        : "var(--sbt-primary)",
-                  }}
+              {perPc > 0 && (item.innerQty || 0) > 0 && (
+                <div
+                  style={{ color: "var(--sbt-text-muted)" }}
+                  className="text-[10px] tabular-nums"
                 >
-                  {formatCleanNumber(totalPcs)}
-                </span>
-                <span
-                  style={{
-                    backgroundColor: "var(--sbt-subtle-bg)",
-                    color: isOut
-                      ? "var(--sbt-danger)"
-                      : isLow
-                        ? "var(--sbt-warning, var(--sbt-text-main))"
-                        : "var(--sbt-primary)",
-                    border: "1px solid var(--sbt-border)",
-                  }}
-                  className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase"
-                >
-                  {isOut ? "Out" : isLow ? "Low" : "In Stock"}
-                </span>
-              </div>
-
-              {isSelectedRow && (
-                <div className="inline-flex items-center gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setInspectedItemId(item.id);
-                    }}
-                    style={{ color: "var(--sbt-text-main)" }}
-                    className="inline-flex items-center gap-0.5 text-[10px] font-semibold hover:underline cursor-pointer"
-                  >
-                    <Eye className="h-3 w-3" />
-                    <span>Stock</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleBeginEditItem(item);
-                    }}
-                    disabled={locked}
-                    style={{ color: "var(--sbt-primary)" }}
-                    className="inline-flex items-center gap-0.5 text-[10px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
-                  >
-                    <Pencil className="h-3 w-3" />
-                    <span>Edit</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      requestDeleteItem(item);
-                    }}
-                    disabled={locked}
-                    style={{ color: "var(--sbt-danger)" }}
-                    className="inline-flex items-center gap-0.5 text-[10px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    <span>Delete</span>
-                  </button>
+                  {formatCleanNumber(perPc)} / pc
                 </div>
               )}
             </div>
           );
         },
       },
+      {
+        key: "totalPcs",
+        header: "Total Pcs",
+        align: "center",
+        widthClass: "w-20",
+        render: ({ item }) => {
+          const totalPcs = getItemTotalStock(item, selectedWarehouseId);
+          const isLow = totalPcs > 0 && totalPcs <= (item.reorderLevel || 0);
+          const isOut = totalPcs <= 0;
+
+          return (
+            <span
+              style={{
+                color: isOut
+                  ? "var(--sbt-danger)"
+                  : isLow
+                    ? "var(--sbt-warning, var(--sbt-text-main))"
+                    : "var(--sbt-primary)",
+              }}
+              className="font-bold text-xs tabular-nums whitespace-nowrap"
+            >
+              {formatCleanNumber(totalPcs)}
+            </span>
+          );
+        },
+      },
+      {
+        key: "status",
+        header: "Status",
+        align: "center",
+        widthClass: "w-20",
+        render: ({ item }) => {
+          const totalPcs = getItemTotalStock(item, selectedWarehouseId);
+          const isLow = totalPcs > 0 && totalPcs <= (item.reorderLevel || 0);
+          const isOut = totalPcs <= 0;
+
+          return (
+            <span
+              style={{
+                backgroundColor: "var(--sbt-subtle-bg)",
+                color: isOut
+                  ? "var(--sbt-danger)"
+                  : isLow
+                    ? "var(--sbt-warning, var(--sbt-text-main))"
+                    : "var(--sbt-primary)",
+                border: "1px solid var(--sbt-border)",
+              }}
+              className="px-2 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wide whitespace-nowrap"
+            >
+              {isOut ? "Out" : isLow ? "Low" : "In Stock"}
+            </span>
+          );
+        },
+      },
+      {
+        key: "stockAmount",
+        header: "Stock Amount",
+        align: "center",
+        widthClass: "w-28",
+        render: ({ item }) => {
+          const totalPcs = getItemTotalStock(item, selectedWarehouseId);
+          const valuation = calculateItemStockValuation(item, totalPcs);
+          return (
+            <div className="font-bold text-xs tabular-nums leading-tight whitespace-nowrap">
+              {valuation.toLocaleString()}{" "}
+              <span
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[10px] font-normal"
+              >
+                PKR
+              </span>
+            </div>
+          );
+        },
+      },
+      {
+        key: "actions",
+        header: "Actions",
+        align: "center",
+        widthClass: "w-20",
+        render: ({ item }) => (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+          >
+            <button
+              type="button"
+              title="Edit Item"
+              disabled={locked}
+              onClick={() => handleBeginEditItem(item)}
+              style={{ color: "var(--sbt-primary)" }}
+              className="p-1 rounded hover:opacity-80 disabled:opacity-35 cursor-pointer"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Delete Item"
+              disabled={locked}
+              onClick={() => requestDeleteItem(item)}
+              style={{ color: "var(--sbt-danger)" }}
+              className="p-1 rounded hover:opacity-80 disabled:opacity-35 cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ),
+      },
     ],
-    [
-      selectedWarehouseId,
-      activeRowId,
-      locked,
-      handleBeginEditItem,
-      requestDeleteItem,
-    ]
+    [selectedWarehouseId, locked, handleBeginEditItem, requestDeleteItem]
   );
 
   const auditColumns: DataTableColumn<InventoryAuditEntry>[] = useMemo(
@@ -1310,7 +1278,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         header: "Item",
         align: "center",
         render: (entry) => (
-          <span className="font-semibold">
+          <span className="font-semibold text-xs">
             <span
               style={{ color: "var(--sbt-text-muted)" }}
               className="font-mono mr-1.5"
@@ -1325,7 +1293,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         key: "warehouse",
         header: "Warehouse",
         align: "center",
-        render: (entry) => entry.warehouseName,
+        render: (entry) => <span className="text-xs">{entry.warehouseName}</span>,
       },
       {
         key: "type",
@@ -1361,7 +1329,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                     ? "var(--sbt-primary)"
                     : "var(--sbt-text-muted)",
             }}
-            className="font-bold"
+            className="font-bold text-xs"
           >
             {entry.deltaPcs > 0
               ? `+${formatCleanNumber(entry.deltaPcs)}`
@@ -1374,7 +1342,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         header: "Balance After",
         align: "center",
         render: (entry) => (
-          <span className="font-semibold">
+          <span className="font-semibold text-xs">
             {formatCleanNumber(entry.balanceAfterPcs)} pcs
           </span>
         ),
@@ -1384,7 +1352,9 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         header: "Reference / Note",
         align: "center",
         render: (entry) => (
-          <span style={{ color: "var(--sbt-text-muted)" }}>{entry.reason}</span>
+          <span style={{ color: "var(--sbt-text-muted)" }} className="text-xs">
+            {entry.reason}
+          </span>
         ),
       },
     ],
@@ -1397,8 +1367,17 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         backgroundColor: "var(--sbt-page-bg)",
         color: "var(--sbt-text-main)",
       }}
-      className="h-full w-full flex flex-col gap-3 overflow-hidden relative"
+      className="w-full flex flex-col gap-2.5 relative"
     >
+      {/* Hidden CSV File Input */}
+      <input
+        ref={csvFileInputRef}
+        type="file"
+        accept=".csv,text/csv"
+        onChange={handleImportCsvFile}
+        className="hidden"
+      />
+
       {/* Clear Stock Ledger Confirmation Modal */}
       {confirmClearAuditOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
@@ -1474,8 +1453,8 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                   className="text-[11px] mt-0.5"
                 >
                   {inspectedItem.category} · Reorder Alert at{" "}
-                  {inspectedItem.reorderLevel} pcs · Cost{" "}
-                  {(inspectedItem.costPrice || 0).toLocaleString()} PKR/pc
+                  {inspectedItem.reorderLevel} pcs · Sub Unit Cost{" "}
+                  {(inspectedItem.costPrice || 0).toLocaleString()} PKR
                 </div>
               </div>
               <button
@@ -1502,8 +1481,9 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                     inspectedItem,
                     whPcs
                   );
-                  const whVal = Math.round(
-                    whPcs * (inspectedItem.costPrice || 0)
+                  const whVal = calculateItemStockValuation(
+                    inspectedItem,
+                    whPcs
                   );
                   return (
                     <div
@@ -1676,52 +1656,70 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       )}
 
       {/* Enterprise KPI Summary Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 shrink-0">
-        <div style={PANEL_STYLE} className="p-3">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 shrink-0">
+        <div style={PANEL_STYLE} className="p-2.5">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
             className="text-[11px] font-medium flex items-center justify-between"
           >
-            <span>Active SKUs / Healthy</span>
-            <Layers
+            <span>Days of Inventory (DOI)</span>
+            <Clock
               style={{ color: "var(--sbt-primary)" }}
               className="h-3.5 w-3.5"
             />
           </div>
-          <div className="text-base font-bold tabular-nums mt-1 flex items-baseline gap-2">
-            <span>{summary.totalSkus.toLocaleString()}</span>
-            <span
-              style={{ color: "var(--sbt-text-muted)" }}
-              className="text-[11px] font-normal"
-            >
-              ({summary.healthyStockCount} healthy)
-            </span>
+          <div className="text-base font-bold tabular-nums mt-0.5 flex items-baseline gap-2">
+            <span>{doiMetrics.formattedDays}</span>
+            {doiMetrics.dailyBurnRate > 0 && (
+              <span
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-normal"
+              >
+                ({formatCleanNumber(Math.round(doiMetrics.dailyBurnRate * 10) / 10)} pcs/d)
+              </span>
+            )}
           </div>
         </div>
 
-        <div style={PANEL_STYLE} className="p-3">
+        <div style={PANEL_STYLE} className="p-2.5">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
             className="text-[11px] font-medium flex items-center justify-between"
           >
-            <span>Total Units / Cartons</span>
+            <span>Inventory Turnover</span>
+            <RefreshCw
+              style={{ color: "var(--sbt-primary)" }}
+              className="h-3.5 w-3.5"
+            />
+          </div>
+          <div className="text-base font-bold tabular-nums mt-0.5 flex items-baseline gap-2">
+            <span>{turnoverMetrics.formattedRatio}</span>
+            <span
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="text-[11px] font-normal"
+            >
+              ({formatCleanNumber(turnoverMetrics.outboundPcs)} pcs out)
+            </span>
+          </div>
+        </div>
+
+        <div style={PANEL_STYLE} className="p-2.5">
+          <div
+            style={{ color: "var(--sbt-text-muted)" }}
+            className="text-[11px] font-medium flex items-center justify-between"
+          >
+            <span>Total On-Hand Stock</span>
             <Boxes
               style={{ color: "var(--sbt-text-muted)" }}
               className="h-3.5 w-3.5"
             />
           </div>
-          <div className="text-base font-bold tabular-nums mt-1 flex items-baseline gap-2">
+          <div className="text-base font-bold tabular-nums mt-0.5">
             <span>{formatCleanNumber(summary.totalUnits)} pcs</span>
-            <span
-              style={{ color: "var(--sbt-text-muted)" }}
-              className="text-[11px] font-normal"
-            >
-              ({formatCleanNumber(summary.totalMasterCartons)} ctn)
-            </span>
           </div>
         </div>
 
-        <div style={PANEL_STYLE} className="p-3">
+        <div style={PANEL_STYLE} className="p-2.5">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
             className="text-[11px] font-medium flex items-center justify-between"
@@ -1732,7 +1730,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               className="h-3.5 w-3.5"
             />
           </div>
-          <div className="text-base font-bold tabular-nums mt-1">
+          <div className="text-base font-bold tabular-nums mt-0.5">
             {summary.totalStockValue.toLocaleString()}{" "}
             <span
               style={{ color: "var(--sbt-text-muted)" }}
@@ -1743,7 +1741,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
           </div>
         </div>
 
-        <div style={PANEL_STYLE} className="p-3">
+        <div style={PANEL_STYLE} className="p-2.5">
           <div
             style={{ color: "var(--sbt-text-muted)" }}
             className="text-[11px] font-medium flex items-center justify-between"
@@ -1754,7 +1752,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               className="h-3.5 w-3.5"
             />
           </div>
-          <div className="text-base font-bold tabular-nums mt-1 flex items-center gap-1.5">
+          <div className="text-base font-bold tabular-nums mt-0.5 flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => {
@@ -1850,6 +1848,15 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             onClick={handleExportCsv}
           >
             CSV
+          </ActionButton>
+
+          <ActionButton
+            variant="secondary"
+            icon={<Upload className="h-3.5 w-3.5" />}
+            disabled={locked}
+            onClick={() => csvFileInputRef.current?.click()}
+          >
+            Upload CSV
           </ActionButton>
 
           <ActionButton
@@ -2061,12 +2068,12 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
 
             <TextInput
               compactLabel
-              label="Cost / Purchase (PKR) *"
+              label="Sub Unit Cost (PKR) *"
               type="number"
               inputMode="decimal"
               min={1}
               required
-              placeholder="Cost / Purchase"
+              placeholder="Sub Unit Cost"
               value={costPrice}
               onKeyDown={(e) => blockNonPositiveNumericKeys(e, true)}
               onChange={(e) =>
@@ -2875,12 +2882,12 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       )}
 
       {/* Main Content Grid: Stock Catalog OR Audit Ledger */}
-      <div className="flex-1 min-h-0 flex flex-col">
+      <div className="w-full flex flex-col">
         {activeTab === "CATALOG" ? (
           inventoryTableRows.length === 0 ? (
             <div
               style={PANEL_STYLE}
-              className="flex-1 flex flex-col items-center justify-center gap-2.5 p-6 text-center"
+              className="flex flex-col items-center justify-center gap-2.5 p-6 text-center"
             >
               <div className="text-xs font-semibold">
                 {activeFilterCount > 0
@@ -2913,12 +2920,9 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               columns={inventoryColumns}
               data={inventoryTableRows}
               getRowKey={(row) => row.item.id}
-              selectedRowKey={activeRowId}
-              onRowClick={({ item }) =>
-                setActiveRowId((prev) => (prev === item.id ? null : item.id))
-              }
+              onRowClick={({ item }) => setInspectedItemId(item.id)}
               zebra
-              maxHeightClass="h-full"
+              compact
               emptyMessage="No inventory items found."
             />
           )
@@ -2928,7 +2932,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             data={filteredAuditLogs}
             getRowKey={(entry) => entry.id}
             zebra
-            maxHeightClass="h-full"
+            compact
             emptyMessage="No stock movements match the selected filter."
           />
         )}
