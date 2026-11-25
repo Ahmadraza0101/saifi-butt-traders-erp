@@ -1,16 +1,46 @@
 import { ErpSettingsState, PaymentModeKey } from "@/types/erp.types";
 import {
+  appendAuditLogEntries,
+  formatCleanNumber,
   getItemTotalStock,
+  getItemUnitBreakdown,
   getItemsFromSettings,
+  InventoryAuditEntry,
   InventoryItemRecord,
+  loadInitialAuditLogs,
+  saveAuditLogsToStorage,
 } from "@/modules/inventory/Inventory.logic";
 
 export type InvoicePaymentModeKey = PaymentModeKey;
-export type SellingUnitMode = "base" | "pcs" | "dozen" | "pack";
+export type SellingUnitMode = "box" | "jar" | "sack" | "pcs";
+export type SalesChannelValue =
+  | "order_booker"
+  | "direct_counter"
+  | "wholesale"
+  | "agency"
+  | "distributor";
 
 const PREFERRED_WAREHOUSE_STORAGE_KEY = "sbt_new_invoice_selected_warehouse_v1";
 const PREFERRED_SALES_AGENT_STORAGE_KEY =
   "sbt_new_invoice_selected_sales_agent_v1";
+
+export const PACK_UNIT_DEFINITIONS: { mode: SellingUnitMode; label: string }[] = [
+  { mode: "box", label: "Box" },
+  { mode: "jar", label: "Jar" },
+  { mode: "sack", label: "Sack" },
+  { mode: "pcs", label: "Pcs" },
+];
+
+export const SALES_CHANNEL_DEFINITIONS: {
+  value: SalesChannelValue;
+  label: string;
+}[] = [
+  { value: "order_booker", label: "Order Booker" },
+  { value: "direct_counter", label: "Direct Counter" },
+  { value: "wholesale", label: "Wholesale" },
+  { value: "agency", label: "Agency" },
+  { value: "distributor", label: "Distributor" },
+];
 
 export interface SellingModeOption {
   mode: SellingUnitMode;
@@ -25,14 +55,14 @@ export interface InvoiceLineItem {
   name: string;
   urduName?: string;
   unit: string;
-  sellingMode?: SellingUnitMode;
-  packLabel?: string;
-  packMultiplier?: number; // how many base stock units 1 selected unit equals
-  qty: number; // quantity in selected sellingMode
-  unitPrice: number; // price per selected sellingMode unit
+  sellingMode: SellingUnitMode;
+  packLabel: string;
+  packMultiplier: number;
+  qty: number;
+  unitPrice: number;
   discountPercent: number;
   lineTotal: number;
-  availableStock: number; // in base stock units
+  availableStock: number;
 }
 
 export interface InvoiceTotals {
@@ -80,6 +110,39 @@ export interface ItemEntryDraftState {
   editingLineId: string | null;
 }
 
+export interface ThermalReceiptLineView {
+  id: string;
+  sku?: string;
+  title: string;
+  urduName?: string;
+  metaText: string;
+  qtyText: string;
+  rateText: string;
+  totalText: string;
+}
+
+export interface ThermalReceiptData {
+  businessTitle: string;
+  businessAddress: string;
+  businessPhone: string;
+  receiptFooter: string;
+  urduFooterLine: string;
+  invoiceNumber: string;
+  printedAtLabel: string;
+  warehouseLabel: string;
+  customerName: string;
+  customerPhone: string;
+  paymentModeLabel: string;
+  salesChannelLabel: string;
+  notes: string;
+  currencySymbol: string;
+  lines: ThermalReceiptLineView[];
+  subTotalText: string;
+  discountText: string;
+  taxText: string;
+  grandTotalText: string;
+}
+
 function readStorageValue(key: string): string {
   if (typeof window === "undefined") return "";
   try {
@@ -98,12 +161,47 @@ function writeStorageValue(key: string, value: string): void {
   }
 }
 
+function roundMoney(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 100) / 100;
+}
+
+function roundQty(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 10000) / 10000;
+}
+
+export function isValidPackUnitMode(mode: unknown): mode is SellingUnitMode {
+  return (
+    mode === "box" || mode === "jar" || mode === "sack" || mode === "pcs"
+  );
+}
+
+export function normalizePackUnitMode(
+  mode: unknown,
+  fallback: SellingUnitMode = "pcs"
+): SellingUnitMode {
+  return isValidPackUnitMode(mode) ? mode : fallback;
+}
+
 export function normalizeDiscountPercent(value: unknown): number {
   const raw = String(value ?? "").trim();
   if (raw === "") return 0;
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0) return 0;
-  return Math.min(100, Number(num.toFixed(2)));
+  return Math.min(100, roundMoney(num));
+}
+
+export function normalizePositiveQty(value: unknown, fallback = 1): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return roundQty(num);
+}
+
+export function normalizeNonNegativeRate(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return roundMoney(num);
 }
 
 export function createBlankItemDraftState(): ItemEntryDraftState {
@@ -111,32 +209,11 @@ export function createBlankItemDraftState(): ItemEntryDraftState {
     itemSearchQuery: "",
     selectedItemId: "",
     selectedItem: null,
-    sellingMode: "base",
-    qtyInput: "",
+    sellingMode: "pcs",
+    qtyInput: "1",
     rateInput: "",
     discountInput: "",
     editingLineId: null,
-  };
-}
-
-export function resetItemEntryAfterAdd(params: {
-  lines: InvoiceLineItem[];
-  item: InventoryItemRecord;
-  warehouseId: string;
-  settings: ErpSettingsState;
-  qty: number;
-  sellingMode: SellingUnitMode;
-  unitPrice: number;
-  discountPercent: number;
-}): {
-  lines: InvoiceLineItem[];
-  draft: ItemEntryDraftState;
-} {
-  const nextLines = upsertInvoiceLineItem(params);
-
-  return {
-    lines: nextLines,
-    draft: createBlankItemDraftState(),
   };
 }
 
@@ -191,110 +268,85 @@ export function persistPreferredWarehouseId(warehouseId: string): void {
 }
 
 export function resolvePreferredSalesAgentId(
-  settings: ErpSettingsState
-): string {
-  const agents = Array.isArray(settings.salesAgents) ? settings.salesAgents : [];
-  const savedAgentId = readStorageValue(PREFERRED_SALES_AGENT_STORAGE_KEY);
-
-  if (savedAgentId === "") {
-    return "";
-  }
-
-  if (agents.some((a) => a.id === savedAgentId)) {
-    return savedAgentId;
-  }
-
-  return "";
+  _settings?: ErpSettingsState
+): SalesChannelValue {
+  const savedChannel = readStorageValue(PREFERRED_SALES_AGENT_STORAGE_KEY);
+  const matched = SALES_CHANNEL_DEFINITIONS.find(
+    (item) => item.value === savedChannel
+  );
+  return matched ? matched.value : "order_booker";
 }
 
 export function persistPreferredSalesAgentId(salesAgentId: string): void {
-  writeStorageValue(PREFERRED_SALES_AGENT_STORAGE_KEY, salesAgentId ?? "");
+  const matched = SALES_CHANNEL_DEFINITIONS.find(
+    (item) => item.value === salesAgentId
+  );
+  writeStorageValue(
+    PREFERRED_SALES_AGENT_STORAGE_KEY,
+    matched ? matched.value : "order_booker"
+  );
 }
 
-export function getItemPackCapacity(item: InventoryItemRecord): number {
-  const raw = item as unknown as {
-    packSize?: number;
-    unitsPerPack?: number;
-    pcsPerPack?: number;
-    itemsPerJar?: number;
-    itemsPerCarton?: number;
-    unit?: string;
-  };
-  const explicit = Number(
-    raw.packSize ??
-      raw.unitsPerPack ??
-      raw.pcsPerPack ??
-      raw.itemsPerJar ??
-      raw.itemsPerCarton ??
-      0
+export function getSalesChannelLabel(channelValue?: string): string {
+  const matched = SALES_CHANNEL_DEFINITIONS.find(
+    (item) => item.value === channelValue
   );
-  if (explicit > 1) return explicit;
+  return matched ? matched.label : "Order Booker";
+}
 
-  const unitLower = (raw.unit || item.unit || "").trim().toLowerCase();
-  if (unitLower.includes("dozen")) return 12;
+function getPackMultiplierFromBreakdown(
+  item: InventoryItemRecord | null,
+  mode: SellingUnitMode
+): number {
+  if (mode === "pcs" || !item) return 1;
+
+  const breakdown = getItemUnitBreakdown(item, 0);
+  const masterLabel = (breakdown.masterUnitLabel || "").toLowerCase();
+  const subLabel = (breakdown.subUnitLabel || "").toLowerCase();
+  const masterMult =
+    breakdown.totalPcsPerMaster > 1 ? breakdown.totalPcsPerMaster : 1;
+  const subMult =
+    breakdown.innerPcsPerSubUnit > 1 ? breakdown.innerPcsPerSubUnit : 1;
+
+  if (mode === "box") {
+    if (subLabel.includes("box") && subMult > 1) return subMult;
+    if (masterLabel.includes("box") && masterMult > 1) return masterMult;
+    if (subMult > 1) return subMult;
+    if (masterMult > 1) return masterMult;
+    return 1;
+  }
+
+  if (mode === "jar") {
+    if (subLabel.includes("jar") && subMult > 1) return subMult;
+    if (masterLabel.includes("jar") && masterMult > 1) return masterMult;
+    if (subMult > 1) return subMult;
+    return 1;
+  }
+
+  if (mode === "sack") {
+    if (masterLabel.includes("sack") && masterMult > 1) return masterMult;
+    if (subLabel.includes("sack") && subMult > 1) return subMult;
+    if (masterMult > 1) return masterMult;
+    return 1;
+  }
+
   return 1;
 }
 
 export function getSellingModeOptions(
   item: InventoryItemRecord | null
 ): SellingModeOption[] {
-  if (!item) {
-    return [{ mode: "pcs", label: "Loose (pcs)", multiplier: 1 }];
-  }
-
-  const baseUnit = (item.unit || "pcs").trim() || "pcs";
-  const baseLower = baseUnit.toLowerCase();
-  const packCapacity = getItemPackCapacity(item);
-
-  const options: SellingModeOption[] = [
-    {
-      mode: "base",
-      label: baseUnit,
-      multiplier: 1,
-    },
-  ];
-
-  if (
-    packCapacity > 1 &&
-    !baseLower.includes("pcs") &&
-    !baseLower.includes("piece")
-  ) {
-    options.push({
-      mode: "pcs",
-      label: "Loose (pcs)",
-      multiplier: 1 / packCapacity,
-    });
-    if (packCapacity >= 12) {
-      options.push({
-        mode: "dozen",
-        label: "Dozen (12 pcs)",
-        multiplier: 12 / packCapacity,
-      });
-    }
-  } else if (baseLower.includes("dozen")) {
-    options.push({
-      mode: "pcs",
-      label: "Loose (pcs)",
-      multiplier: 1 / 12,
-    });
-  } else if (!options.some((o) => o.mode === "pcs")) {
-    options.push({
-      mode: "pcs",
-      label: "Loose (pcs)",
-      multiplier: 1,
-    });
-  }
-
-  return options;
+  return PACK_UNIT_DEFINITIONS.map((def) => ({
+    mode: def.mode,
+    label: def.label,
+    multiplier: getPackMultiplierFromBreakdown(item, def.mode),
+  }));
 }
 
-export function getComputedUnitPrice(
-  item: InventoryItemRecord | null,
-  multiplier = 1
-): number {
-  if (!item) return 0;
-  const basePrice = Number(item.salePrice || 0);
-  return Number((basePrice * Math.max(0, multiplier)).toFixed(2));
+export function getDefaultSellingMode(
+  _item: InventoryItemRecord | null
+): SellingUnitMode {
+  return "pcs";
 }
 
 export function formatInvoiceNumber(
@@ -343,17 +395,22 @@ export function filterCatalogItems(
   selectedItem: InventoryItemRecord | null
 ): InventoryItemRecord[] {
   const q = query.trim().toLowerCase();
-  if (!q) return catalog;
+  const activeCatalog = (Array.isArray(catalog) ? catalog : []).filter(
+    (c) => c && c.isActive !== false
+  );
+  if (!q) return activeCatalog;
 
   if (selectedItem && q === selectedItem.name.trim().toLowerCase()) {
-    return catalog;
+    return activeCatalog;
   }
 
-  return catalog.filter((item) => {
+  return activeCatalog.filter((item) => {
     const skuMatch = (item.sku || "").toLowerCase().includes(q);
+    const barcodeMatch = (item.barcode || "").toLowerCase().includes(q);
     const nameMatch = (item.name || "").toLowerCase().includes(q);
     const urduMatch = (item.urduName || "").toLowerCase().includes(q);
-    return skuMatch || nameMatch || urduMatch;
+    const catMatch = (item.category || "").toLowerCase().includes(q);
+    return skuMatch || barcodeMatch || nameMatch || urduMatch || catMatch;
   });
 }
 
@@ -364,10 +421,13 @@ export function findExactCatalogMatch(
   const normalized = query.trim().toLowerCase();
   if (!normalized) return undefined;
 
-  return catalog.find(
+  return (Array.isArray(catalog) ? catalog : []).find(
     (c) =>
-      (c.name || "").trim().toLowerCase() === normalized ||
-      (c.sku || "").trim().toLowerCase() === normalized
+      c &&
+      c.isActive !== false &&
+      ((c.name || "").trim().toLowerCase() === normalized ||
+        (c.sku || "").trim().toLowerCase() === normalized ||
+        (c.barcode || "").trim().toLowerCase() === normalized)
   );
 }
 
@@ -378,10 +438,12 @@ export function calculateQuickLinePreview(params: {
   discountPercent: number;
 }): number {
   if (!params.hasSelectedItem) return 0;
-  const gross =
-    Math.max(1, Number(params.qty || 1)) * Math.max(0, Number(params.rate || 0));
+  const qty = Math.max(0, Number(params.qty || 0));
+  const rate = Math.max(0, Number(params.rate || 0));
+  if (qty <= 0 || rate <= 0) return 0;
+  const gross = qty * rate;
   const disc = (gross * normalizeDiscountPercent(params.discountPercent)) / 100;
-  return Math.max(0, Number((gross - disc).toFixed(2)));
+  return Math.max(0, roundMoney(gross - disc));
 }
 
 export function buildInvoiceLineFromCatalog(
@@ -389,14 +451,19 @@ export function buildInvoiceLineFromCatalog(
   warehouseId: string,
   _settings: ErpSettingsState,
   qty = 1,
-  sellingMode: SellingUnitMode = "base"
+  sellingMode: SellingUnitMode = "pcs",
+  openSalePrice = 0
 ): InvoiceLineItem {
-  const safeQty = Math.max(1, Number(qty || 1));
+  const safeQty = normalizePositiveQty(qty, 1);
   const availableStock = getItemTotalStock(item, warehouseId);
+  const normalizedMode = normalizePackUnitMode(sellingMode, "pcs");
   const modes = getSellingModeOptions(item);
-  const chosenMode = modes.find((m) => m.mode === sellingMode) ?? modes[0];
+  const chosenMode =
+    modes.find((m) => m.mode === normalizedMode) ??
+    modes.find((m) => m.mode === "pcs") ??
+    modes[0];
 
-  const unitPrice = getComputedUnitPrice(item, chosenMode.multiplier);
+  const unitPrice = normalizeNonNegativeRate(openSalePrice);
   const defaultDiscount = 0;
   const rawAmount = safeQty * unitPrice;
   const discountAmount = (rawAmount * defaultDiscount) / 100;
@@ -414,7 +481,7 @@ export function buildInvoiceLineFromCatalog(
     qty: safeQty,
     unitPrice,
     discountPercent: defaultDiscount,
-    lineTotal: Math.max(0, Number((rawAmount - discountAmount).toFixed(2))),
+    lineTotal: Math.max(0, roundMoney(rawAmount - discountAmount)),
     availableStock,
   };
 }
@@ -438,12 +505,16 @@ export function recalculateInvoiceLine(
     patch.qty !== undefined ? Math.max(0, Number(patch.qty || 0)) : line.qty;
   const unitPrice =
     patch.unitPrice !== undefined
-      ? Math.max(0, Number(patch.unitPrice || 0))
-      : line.unitPrice;
+      ? normalizeNonNegativeRate(patch.unitPrice)
+      : normalizeNonNegativeRate(line.unitPrice);
   const discountPercent =
     patch.discountPercent !== undefined
       ? normalizeDiscountPercent(patch.discountPercent)
       : normalizeDiscountPercent(line.discountPercent);
+  const nextMode = normalizePackUnitMode(
+    patch.sellingMode ?? line.sellingMode,
+    "pcs"
+  );
 
   const gross = qty * unitPrice;
   const disc = (gross * discountPercent) / 100;
@@ -451,10 +522,11 @@ export function recalculateInvoiceLine(
   return {
     ...line,
     ...patch,
+    sellingMode: nextMode,
     qty,
     unitPrice,
     discountPercent,
-    lineTotal: Math.max(0, Number((gross - disc).toFixed(2))),
+    lineTotal: Math.max(0, roundMoney(gross - disc)),
   };
 }
 
@@ -467,17 +539,20 @@ export function upsertInvoiceLineItem(params: {
   sellingMode: SellingUnitMode;
   unitPrice: number;
   discountPercent: number;
+  editingLineId?: string | null;
 }): InvoiceLineItem[] {
-  const addQty = Math.max(1, Number(params.qty || 1));
-  const chosenRate = Math.max(0, Number(params.unitPrice || 0));
+  const addQty = normalizePositiveQty(params.qty, 1);
+  const chosenRate = normalizeNonNegativeRate(params.unitPrice);
   const chosenDisc = normalizeDiscountPercent(params.discountPercent);
+  const chosenMode = normalizePackUnitMode(params.sellingMode, "pcs");
 
   const baseBuilt = buildInvoiceLineFromCatalog(
     params.item,
     params.warehouseId,
     params.settings,
     addQty,
-    params.sellingMode
+    chosenMode,
+    chosenRate
   );
 
   const configuredLine = recalculateInvoiceLine(baseBuilt, {
@@ -486,10 +561,18 @@ export function upsertInvoiceLineItem(params: {
     discountPercent: chosenDisc,
   });
 
+  if (params.editingLineId) {
+    return params.lines.map((line) =>
+      line.id === params.editingLineId
+        ? { ...configuredLine, id: line.id }
+        : line
+    );
+  }
+
   const existingIndex = params.lines.findIndex(
     (l) =>
       l.itemId === params.item.id &&
-      (l.sellingMode || "base") === params.sellingMode &&
+      normalizePackUnitMode(l.sellingMode, "pcs") === chosenMode &&
       Number(l.unitPrice) === Number(configuredLine.unitPrice) &&
       Number(l.discountPercent) === Number(configuredLine.discountPercent)
   );
@@ -503,6 +586,28 @@ export function upsertInvoiceLineItem(params: {
   }
 
   return [...params.lines, configuredLine];
+}
+
+export function resetItemEntryAfterAdd(params: {
+  lines: InvoiceLineItem[];
+  item: InventoryItemRecord;
+  warehouseId: string;
+  settings: ErpSettingsState;
+  qty: number;
+  sellingMode: SellingUnitMode;
+  unitPrice: number;
+  discountPercent: number;
+  editingLineId?: string | null;
+}): {
+  lines: InvoiceLineItem[];
+  draft: ItemEntryDraftState;
+} {
+  const nextLines = upsertInvoiceLineItem(params);
+
+  return {
+    lines: nextLines,
+    draft: createBlankItemDraftState(),
+  };
 }
 
 export function calculateInvoiceTotals(
@@ -531,16 +636,16 @@ export function calculateInvoiceTotals(
     ? ((taxableAmount + salesTaxAmount) * withholdingRate) / 100
     : 0;
 
-  const grandTotal = Number(
-    (taxableAmount + salesTaxAmount + withholdingAmount).toFixed(2)
+  const grandTotal = roundMoney(
+    taxableAmount + salesTaxAmount + withholdingAmount
   );
 
   return {
-    subTotal: Number(subTotal.toFixed(2)),
-    totalDiscount: Number(totalDiscount.toFixed(2)),
-    taxableAmount: Number(taxableAmount.toFixed(2)),
-    salesTaxAmount: Number(salesTaxAmount.toFixed(2)),
-    withholdingAmount: Number(withholdingAmount.toFixed(2)),
+    subTotal: roundMoney(subTotal),
+    totalDiscount: roundMoney(totalDiscount),
+    taxableAmount: roundMoney(taxableAmount),
+    salesTaxAmount: roundMoney(salesTaxAmount),
+    withholdingAmount: roundMoney(withholdingAmount),
     grandTotal,
   };
 }
@@ -557,7 +662,7 @@ export function getCustomerItemHistoryLastTwoMonths(params: {
     customerName,
     item,
     daysWindow = 60,
-    limit = 3,
+    limit = 25,
   } = params;
 
   const trimmedCustomer = customerName.trim().toLowerCase();
@@ -569,7 +674,7 @@ export function getCustomerItemHistoryLastTwoMonths(params: {
 
   const matches: CustomerItemHistoryEntry[] = [];
 
-  for (const inv of invoices) {
+  for (const inv of Array.isArray(invoices) ? invoices : []) {
     const invCustomer = (inv.customerName || "").trim().toLowerCase();
     if (!invCustomer || invCustomer !== trimmedCustomer) continue;
 
@@ -589,7 +694,7 @@ export function getCustomerItemHistoryLastTwoMonths(params: {
         invoiceNumber: inv.invoiceNumber,
         dateIso: inv.dateIso,
         qty: Number(line.qty || 0),
-        unit: line.unit || item.unit || "pcs",
+        unit: line.unit || item.unit || "Pcs",
         unitPrice: Number(line.unitPrice || 0),
         discountPercent: normalizeDiscountPercent(line.discountPercent),
         lineTotal: Number(line.lineTotal || 0),
@@ -621,6 +726,7 @@ export function validateAndBuildInvoice(params: {
   error?: string;
   invoice?: SavedInvoiceRecord;
   nextInventoryItems?: InventoryItemRecord[];
+  auditEntries?: InventoryAuditEntry[];
 } {
   const {
     settings,
@@ -666,22 +772,34 @@ export function validateAndBuildInvoice(params: {
       if (requiredBaseStock > currentWhStock + 1e-6) {
         return {
           ok: false,
-          error: `Insufficient stock for "${line.name}" (${currentWhStock} ${
-            catItem?.unit || "pcs"
-          } available).`,
+          error: `Insufficient stock for "${line.name}" (${formatCleanNumber(
+            currentWhStock
+          )} ${catItem?.unit || "Pcs"} available).`,
         };
       }
     }
   }
 
+  const nowIso = new Date().toISOString();
+  const totals = calculateInvoiceTotals(lines, settings);
+  const invoiceNumber = formatInvoiceNumber(settings, warehouseId);
+  const warehouseLabel =
+    (settings.warehouses || []).find((w) => w.id === warehouseId)?.name ||
+    warehouseId ||
+    "Main Warehouse";
+
+  const auditEntries: InventoryAuditEntry[] = [];
+
   const nextCatalog: InventoryItemRecord[] = sourceCatalog.map((catItem) => {
     const matchingLines = lines.filter((l) => l.itemId === catItem.id);
     if (matchingLines.length === 0) return catItem;
 
-    const totalDeductBaseQty = matchingLines.reduce(
-      (acc: number, l) =>
-        acc + Number(l.qty || 0) * Number(l.packMultiplier ?? 1),
-      0
+    const totalDeductBaseQty = roundQty(
+      matchingLines.reduce(
+        (acc: number, l) =>
+          acc + Number(l.qty || 0) * Number(l.packMultiplier ?? 1),
+        0
+      )
     );
 
     const prevMap =
@@ -693,30 +811,55 @@ export function validateAndBuildInvoice(params: {
       prevMap[warehouseId] !== undefined
         ? Number(prevMap[warehouseId])
         : getItemTotalStock(catItem, warehouseId);
-    const nextWhQty = Number((currentWhQty - totalDeductBaseQty).toFixed(4));
+    const nextWhQty = roundQty(currentWhQty - totalDeductBaseQty);
+    const finalWhQty = allowNegativeStock ? nextWhQty : Math.max(0, nextWhQty);
+
+    auditEntries.push({
+      id: `aud-inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: nowIso,
+      itemId: catItem.id,
+      sku: catItem.sku,
+      itemName: catItem.name,
+      warehouseId,
+      warehouseName: warehouseLabel,
+      type: "STOCK_OUT",
+      deltaPcs: -totalDeductBaseQty,
+      balanceAfterPcs: finalWhQty,
+      reason: `Invoice ${invoiceNumber} (${customerName.trim() || "Walk-in Customer"})`,
+    });
 
     return {
       ...catItem,
+      updatedAt: nowIso,
       warehouseStock: {
         ...prevMap,
-        [warehouseId]: allowNegativeStock ? nextWhQty : Math.max(0, nextWhQty),
+        [warehouseId]: finalWhQty,
       },
     };
   });
 
-  const totals = calculateInvoiceTotals(lines, settings);
-  const invoiceNumber = formatInvoiceNumber(settings, warehouseId);
+  const normalizedChannel = resolvePreferredSalesAgentId(settings);
+  const validChannel = SALES_CHANNEL_DEFINITIONS.some(
+    (ch) => ch.value === salesAgentId
+  )
+    ? salesAgentId
+    : normalizedChannel;
 
   const invoice: SavedInvoiceRecord = {
     id: `inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     invoiceNumber,
-    dateIso: new Date().toISOString(),
+    dateIso: nowIso,
     warehouseId,
     customerName: customerName.trim() || "Walk-in Customer",
     customerPhone: customerPhone.trim(),
-    salesAgentId,
+    salesAgentId: validChannel,
     paymentMode,
-    items: lines,
+    items: lines.map((l) => ({
+      ...l,
+      sellingMode: normalizePackUnitMode(l.sellingMode, "pcs"),
+      unit: l.unit || l.packLabel || "Pcs",
+      packLabel: l.packLabel || l.unit || "Pcs",
+    })),
     totals,
     notes: notes.trim(),
   };
@@ -725,5 +868,547 @@ export function validateAndBuildInvoice(params: {
     ok: true,
     invoice,
     nextInventoryItems: nextCatalog,
+    auditEntries,
   };
+}
+
+function formatReceiptTimestamp(dateIso?: string): string {
+  const d = dateIso ? new Date(dateIso) : new Date();
+  if (Number.isNaN(d.getTime())) return formatHistoryDate(dateIso);
+  const datePart = d.toLocaleDateString("en-PK", {
+    day: "2-digit",
+    month: "short",
+    year: "2-digit",
+  });
+  const timePart = d.toLocaleTimeString("en-PK", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return `${datePart} ${timePart}`;
+}
+
+export function buildThermalReceiptData(params: {
+  invoice: SavedInvoiceRecord;
+  settings: ErpSettingsState;
+  warehouseLabel?: string;
+  paymentModeLabel?: string;
+  urduFooterLine?: string;
+}): ThermalReceiptData {
+  const {
+    invoice,
+    settings,
+    warehouseLabel,
+    paymentModeLabel,
+    urduFooterLine,
+  } = params;
+  const currencySymbol = settings.billing?.currencySymbol || "Rs.";
+  const businessTitle = "SAIFI BUTT TRADERS";
+  const businessAddress = "";
+  const businessPhone = "";
+  const receiptFooter = "Thank you for your business!";
+  const resolvedUrduFooter =
+    urduFooterLine !== undefined
+      ? urduFooterLine.trim()
+      : "آپ کے کاروبار کا شکریہ";
+
+  const totalTax = roundMoney(
+    Number(invoice.totals?.salesTaxAmount || 0) +
+      Number(invoice.totals?.withholdingAmount || 0)
+  );
+  const totalDiscount = roundMoney(Number(invoice.totals?.totalDiscount || 0));
+  const subTotal = roundMoney(Number(invoice.totals?.subTotal || 0));
+  const grandTotal = roundMoney(Number(invoice.totals?.grandTotal || 0));
+
+  const resolvedWarehouse =
+    warehouseLabel ||
+    (Array.isArray(settings.warehouses) ? settings.warehouses : []).find(
+      (w) => w.id === invoice.warehouseId
+    )?.name ||
+    invoice.warehouseId ||
+    "Main Warehouse";
+
+  const resolvedPayment =
+    paymentModeLabel ||
+    getAvailablePaymentModes(settings).find((m) => m.key === invoice.paymentMode)
+      ?.label ||
+    String(invoice.paymentMode || "Cash");
+
+  const resolvedChannel = getSalesChannelLabel(invoice.salesAgentId);
+
+  const safeLines: ThermalReceiptLineView[] = (
+    Array.isArray(invoice.items) ? invoice.items : []
+  ).map((line, index) => {
+    const discText =
+      Number(line.discountPercent || 0) > 0
+        ? `Disc ${Number(line.discountPercent)}%`
+        : "";
+    return {
+      id: line.id || `r-line-${index}`,
+      sku: line.sku || "",
+      title: line.name || "Item",
+      urduName: line.urduName,
+      metaText: discText,
+      qtyText: formatCleanNumber(Number(line.qty || 0)),
+      rateText: Number(line.unitPrice || 0).toLocaleString(),
+      totalText: Number(line.lineTotal || 0).toLocaleString(),
+    };
+  });
+
+  return {
+    businessTitle,
+    businessAddress,
+    businessPhone,
+    receiptFooter,
+    urduFooterLine: resolvedUrduFooter,
+    invoiceNumber: invoice.invoiceNumber,
+    printedAtLabel: formatReceiptTimestamp(invoice.dateIso),
+    warehouseLabel: resolvedWarehouse,
+    customerName: invoice.customerName || "Walk-in Customer",
+    customerPhone: invoice.customerPhone || "",
+    paymentModeLabel: resolvedPayment,
+    salesChannelLabel: resolvedChannel,
+    notes: invoice.notes || "",
+    currencySymbol,
+    lines: safeLines,
+    subTotalText: `${currencySymbol} ${subTotal.toLocaleString()}`,
+    discountText:
+      totalDiscount > 0
+        ? `-${currencySymbol} ${totalDiscount.toLocaleString()}`
+        : `${currencySymbol} 0`,
+    taxText: `${currencySymbol} ${totalTax.toLocaleString()}`,
+    grandTotalText: `${currencySymbol} ${grandTotal.toLocaleString()}`,
+  };
+}
+
+function escapeReceiptHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
+  const rowsHtml = (Array.isArray(receipt.lines) ? receipt.lines : [])
+    .map((line, idx) => {
+      const metaPart = line.metaText
+        ? `<div class="meta">${escapeReceiptHtml(line.metaText)}</div>`
+        : "";
+      const urduValue = (line.urduName || "").trim() || "—";
+      return `
+        <tr>
+          <td class="col-sr bold">${idx + 1}</td>
+          <td class="col-eng">
+            <div class="item-title">${escapeReceiptHtml(line.title)}</div>
+            ${metaPart}
+          </td>
+          <td class="col-urdu bold" dir="rtl">${escapeReceiptHtml(urduValue)}</td>
+          <td class="col-num bold">${escapeReceiptHtml(line.qtyText)}</td>
+          <td class="col-num bold">${escapeReceiptHtml(line.rateText)}</td>
+          <td class="col-num bold">${escapeReceiptHtml(line.totalText)}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  const customerBlock = `
+    <div class="party-section">
+      <div class="party-heading">BILL TO / ACCOUNT</div>
+      <div class="meta-row">
+        <span class="label">Customer</span>
+        <span class="val bold">${escapeReceiptHtml(receipt.customerName || "Walk-in Customer")}</span>
+      </div>
+      <div class="meta-row">
+        <span class="label">Phone</span>
+        <span class="val bold">${escapeReceiptHtml(receipt.customerPhone || "—")}</span>
+      </div>
+      <div class="meta-row">
+        <span class="label">Payment</span>
+        <span class="val bold">${escapeReceiptHtml(receipt.paymentModeLabel)}</span>
+      </div>
+    </div>
+  `;
+
+  const notesLine = receipt.notes
+    ? `<div class="notes"><span class="notes-lbl">REMARKS:</span> ${escapeReceiptHtml(receipt.notes)}</div>`
+    : "";
+
+  const urduFooterHtml = receipt.urduFooterLine
+    ? `<div class="urdu-footer" dir="rtl">${escapeReceiptHtml(receipt.urduFooterLine)}</div>`
+    : "";
+
+  return `<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>INV # ${escapeReceiptHtml(receipt.invoiceNumber)}</title>
+    <style>
+      @page {
+        size: 80mm auto;
+        margin: 4mm;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 72mm;
+        max-width: 72mm;
+        margin: 0 auto;
+        padding: 0;
+        background: #ffffff;
+        color: #000000;
+        font-family: "Courier New", Courier, monospace;
+        font-size: 8.2px;
+        font-weight: 600;
+        line-height: 1.25;
+      }
+      .invoice-frame {
+        width: 100%;
+        border: 1.5px solid #000000;
+        padding: 2mm;
+        background: #ffffff;
+        color: #000000;
+      }
+      .header {
+        text-align: center;
+        border-bottom: 1.5px solid #000000;
+        padding-bottom: 3.5px;
+        margin-bottom: 3.5px;
+      }
+      .brand {
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.6px;
+        text-transform: uppercase;
+        color: #000000;
+      }
+      .doc-tag {
+        display: inline-block;
+        margin-top: 2px;
+        padding: 1px 7px;
+        border: 1.2px solid #000000;
+        font-size: 7px;
+        font-weight: 700;
+        letter-spacing: 0.7px;
+        text-transform: uppercase;
+        color: #000000;
+      }
+      .inv-strip {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 4px;
+        margin-top: 3.5px;
+        padding-top: 2.5px;
+        border-top: 1px solid #000000;
+        font-size: 7.5px;
+        font-weight: 700;
+        color: #000000;
+      }
+      .party-section {
+        border-bottom: 1.5px solid #000000;
+        padding-bottom: 3px;
+        margin-bottom: 3.5px;
+      }
+      .party-heading {
+        font-size: 7px;
+        font-weight: 700;
+        letter-spacing: 0.7px;
+        text-transform: uppercase;
+        padding-bottom: 1.5px;
+        margin-bottom: 2px;
+        border-bottom: 1px solid #000000;
+        color: #000000;
+      }
+      .meta-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 6px;
+        font-size: 7.8px;
+        padding: 1px 0;
+        color: #000000;
+      }
+      .label {
+        font-weight: 700;
+        color: #000000;
+        flex-shrink: 0;
+      }
+      .val {
+        color: #000000;
+        text-align: right;
+        word-break: break-word;
+      }
+      .bold {
+        font-weight: 700;
+        color: #000000;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+        border: 1.2px solid #000000;
+      }
+      th,
+      td {
+        padding: 2px 0.5px;
+        text-align: center;
+        vertical-align: middle;
+        border-right: 1px solid #000000;
+        color: #000000;
+      }
+      th:last-child,
+      td:last-child {
+        border-right: 0;
+      }
+      thead tr {
+        border-bottom: 1.5px solid #000000;
+        height: 16px;
+      }
+      tbody tr {
+        border-bottom: 1px solid #000000;
+        height: 15px;
+      }
+      tbody tr:last-child {
+        border-bottom: 0;
+      }
+      th.col-sr,
+      td.col-sr {
+        width: 8%;
+        text-align: center;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+      }
+      th.col-eng,
+      td.col-eng {
+        width: 23%;
+        text-align: center;
+        word-break: break-word;
+      }
+      th.col-urdu,
+      td.col-urdu {
+        width: 21%;
+        text-align: center;
+        word-break: break-word;
+      }
+      th.col-num,
+      td.col-num {
+        width: 16%;
+        text-align: center;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+      }
+      th {
+        font-size: 7px;
+        font-weight: 700;
+        letter-spacing: 0.2px;
+        text-transform: uppercase;
+        line-height: 1.15;
+        color: #000000;
+      }
+      .item-title {
+        font-weight: 700;
+        font-size: 7.5px;
+        text-align: center;
+        color: #000000;
+      }
+      .meta {
+        font-size: 6.8px;
+        font-weight: 700;
+        text-align: center;
+        line-height: 1.15;
+        color: #000000;
+      }
+      .summary-section {
+        margin-top: 3.5px;
+        padding-top: 2px;
+        font-size: 8px;
+        font-weight: 700;
+        color: #000000;
+      }
+      .total-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+        padding: 1px 1px;
+        color: #000000;
+      }
+      .grand-total {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+        margin-top: 3px;
+        padding: 3.5px 2px;
+        border-top: 1.5px solid #000000;
+        border-bottom: 1.5px solid #000000;
+        background: transparent;
+        color: #000000;
+        font-size: 9.8px;
+        font-weight: 700;
+      }
+      .notes {
+        margin-top: 3px;
+        padding: 2px 1px;
+        border-top: 1px dashed #000000;
+        font-size: 7.4px;
+        font-weight: 700;
+        word-break: break-word;
+        color: #000000;
+      }
+      .notes-lbl {
+        font-weight: 700;
+        color: #000000;
+      }
+      .footer {
+        margin-top: 4px;
+        padding-top: 3px;
+        text-align: center;
+        font-size: 7.8px;
+        font-weight: 700;
+        color: #000000;
+      }
+      .urdu-footer {
+        margin-top: 2.5px;
+        font-family: "Jameel Noori Nastaleeq", "Noto Nastaliq Urdu", Tahoma, Arial, sans-serif;
+        font-size: 10px;
+        font-weight: 700;
+        line-height: 1.6;
+        color: #000000;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="invoice-frame">
+      <div class="header">
+        <div class="brand">${escapeReceiptHtml(receipt.businessTitle)}</div>
+        <div class="doc-tag">TAX INVOICE / RECEIPT</div>
+        <div class="inv-strip">
+          <span class="bold">INV #: ${escapeReceiptHtml(receipt.invoiceNumber)}</span>
+          <span class="bold">${escapeReceiptHtml(receipt.printedAtLabel)}</span>
+        </div>
+      </div>
+
+      ${customerBlock}
+
+      <table>
+        <thead>
+          <tr>
+            <th class="col-sr">Sr</th>
+            <th class="col-eng">Item</th>
+            <th class="col-urdu">Urdu</th>
+            <th class="col-num">Qty</th>
+            <th class="col-num">Price</th>
+            <th class="col-num">Sub Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rowsHtml}
+        </tbody>
+      </table>
+
+      <div class="summary-section">
+        <div class="total-row">
+          <span>Subtotal</span>
+          <span class="bold">${escapeReceiptHtml(receipt.subTotalText)}</span>
+        </div>
+        <div class="total-row">
+          <span>Discount</span>
+          <span class="bold">${escapeReceiptHtml(receipt.discountText)}</span>
+        </div>
+        <div class="total-row">
+          <span>Tax</span>
+          <span class="bold">${escapeReceiptHtml(receipt.taxText)}</span>
+        </div>
+        <div class="grand-total">
+          <span>GRAND TOTAL</span>
+          <span>${escapeReceiptHtml(receipt.grandTotalText)}</span>
+        </div>
+        ${notesLine}
+      </div>
+
+      <div class="footer">
+        <div class="bold">${escapeReceiptHtml(receipt.receiptFooter)}</div>
+        ${urduFooterHtml}
+      </div>
+    </div>
+  </body>
+</html>`;
+}
+
+export function print80mmReceipt(receipt: ThermalReceiptData): boolean {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return false;
+  }
+
+  const html = build80mmReceiptHtml(receipt);
+  const existingFrame = document.getElementById("sbt-80mm-receipt-frame");
+  if (existingFrame && existingFrame.parentNode) {
+    existingFrame.parentNode.removeChild(existingFrame);
+  }
+
+  const iframe = document.createElement("iframe");
+  iframe.id = "sbt-80mm-receipt-frame";
+  iframe.setAttribute("aria-hidden", "true");
+  iframe.style.position = "fixed";
+  iframe.style.right = "0";
+  iframe.style.bottom = "0";
+  iframe.style.width = "80mm";
+  iframe.style.height = "1px";
+  iframe.style.border = "0";
+  iframe.style.opacity = "0.01";
+  iframe.style.pointerEvents = "none";
+  document.body.appendChild(iframe);
+
+  const iframeWin = iframe.contentWindow;
+  const iframeDoc = iframeWin?.document;
+  if (!iframeDoc || !iframeWin) {
+    iframe.remove();
+    return false;
+  }
+
+  iframeDoc.open();
+  iframeDoc.write(html);
+  iframeDoc.close();
+
+  const cleanup = () => {
+    setTimeout(() => {
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe);
+      }
+    }, 600);
+  };
+
+  const triggerFramePrint = () => {
+    try {
+      iframeWin.focus();
+      iframeWin.onafterprint = cleanup;
+      iframeWin.print();
+      setTimeout(cleanup, 4000);
+    } catch {
+      cleanup();
+    }
+  };
+
+  requestAnimationFrame(() => {
+    setTimeout(triggerFramePrint, 150);
+  });
+
+  return true;
+}
+
+export function recordInvoiceStockAudit(
+  settings: ErpSettingsState,
+  entries?: InventoryAuditEntry[],
+  onAuditLogsChange?: (nextLogs: InventoryAuditEntry[]) => void
+): void {
+  if (!entries || entries.length === 0) return;
+  const existing = loadInitialAuditLogs(settings);
+  const merged = appendAuditLogEntries(existing, entries);
+  saveAuditLogsToStorage(merged);
+  onAuditLogsChange?.(merged);
 }

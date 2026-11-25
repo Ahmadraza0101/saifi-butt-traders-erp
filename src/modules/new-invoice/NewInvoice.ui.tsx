@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -8,24 +8,37 @@ import {
   Hash,
   History,
   Lock,
+  Pencil,
   Plus,
   Printer,
+  RotateCcw,
   Search,
   Trash2,
   User,
   Warehouse,
   X,
 } from "lucide-react";
-import { ActionButton, DataTable, SelectInput, type DataTableColumn } from "@/components/ui";
+import {
+  ActionButton,
+  DataTable,
+  SelectInput,
+  type DataTableColumn,
+} from "@/components/ui";
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
 import {
+  blockNonPositiveNumericKeys,
+  formatCleanNumber,
   getItemTotalStock,
+  getItemUnitBreakdown,
   getItemsFromSettings,
+  InventoryAuditEntry,
   InventoryItemRecord,
+  sanitizeNonNegativeInput,
 } from "@/modules/inventory/Inventory.logic";
 import { loadPersistedInvoices } from "@/modules/invoice-history/InvoiceHistory.logic";
 import { ErpSettingsState, PaymentModeKey } from "@/types/erp.types";
 import {
+  buildThermalReceiptData,
   calculateInvoiceTotals,
   calculateQuickLinePreview,
   filterCatalogItems,
@@ -33,14 +46,21 @@ import {
   formatHistoryDate,
   formatInvoiceNumber,
   getAvailablePaymentModes,
-  getComputedUnitPrice,
   getCustomerItemHistoryLastTwoMonths,
-  getSellingModeOptions,
+  getDefaultSellingMode,
   InvoiceLineItem,
+  normalizeDiscountPercent,
+  normalizeNonNegativeRate,
+  normalizePackUnitMode,
+  normalizePositiveQty,
+  PACK_UNIT_DEFINITIONS,
   persistPreferredSalesAgentId,
   persistPreferredWarehouseId,
+  print80mmReceipt,
+  recordInvoiceStockAudit,
   resolvePreferredSalesAgentId,
   resolvePreferredWarehouseId,
+  SALES_CHANNEL_DEFINITIONS,
   SavedInvoiceRecord,
   SellingUnitMode,
   upsertInvoiceLineItem,
@@ -54,10 +74,32 @@ interface NewInvoiceUiProps {
   selectedWarehouseId?: string;
   onInventoryChange?: (nextItems: InventoryItemRecord[]) => void;
   onInvoiceCreated?: (invoice: SavedInvoiceRecord) => void;
+  onAuditLogsChange?: (nextLogs: InventoryAuditEntry[]) => void;
 }
 
 const FIELD_CLASS =
   "h-8 text-xs leading-none box-border transition-colors duration-150";
+
+const TEXT_INPUT_CLASS = `${FIELD_CLASS} w-full px-2.5 outline-none focus:border-sky-500/70 focus:ring-1 focus:ring-sky-500/30 disabled:opacity-50`;
+
+const NUMERIC_INPUT_CLASS = `${FIELD_CLASS} w-full px-1.5 text-center font-mono tabular-nums outline-none focus:border-sky-500/70 focus:ring-1 focus:ring-sky-500/30 disabled:opacity-50 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none`;
+
+function getFieldSurfaceStyle(): React.CSSProperties {
+  return {
+    backgroundColor: "var(--sbt-input-bg)",
+    color: "var(--sbt-text-main)",
+    border: "1px solid var(--sbt-border)",
+    borderRadius: "var(--sbt-input-radius)",
+  };
+}
+
+function getSummaryChipStyle(): React.CSSProperties {
+  return {
+    backgroundColor: "var(--sbt-subtle-bg)",
+    border: "1px solid var(--sbt-border)",
+    borderRadius: "var(--sbt-input-radius)",
+  };
+}
 
 export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   settings,
@@ -66,6 +108,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   selectedWarehouseId = "ALL",
   onInventoryChange,
   onInvoiceCreated,
+  onAuditLogsChange,
 }) => {
   const locked = isPaidServiceLocked(settings);
 
@@ -81,20 +124,25 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     resolvePreferredWarehouseId({ settings, selectedWarehouseId })
   );
 
-  // Item starts blank until user explicitly selects an item
   const [selectedCatalogId, setSelectedCatalogId] = useState<string>("");
+  const [editingLineId, setEditingLineId] = useState<string | null>(null);
   const [itemSearchQuery, setItemSearchQuery] = useState<string>("");
   const [isItemDropdownOpen, setIsItemDropdownOpen] = useState<boolean>(false);
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
+  const [highlightedIndex, setHighlightedIndex] = useState<number>(-1);
+
   const itemPickerRef = useRef<HTMLDivElement | null>(null);
+  const itemSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const qtyInputRef = useRef<HTMLInputElement | null>(null);
+  const rateInputRef = useRef<HTMLInputElement | null>(null);
 
   const [selectedSellingMode, setSelectedSellingMode] =
     useState<SellingUnitMode>("pcs");
-  const [quickQty, setQuickQty] = useState<number>(1);
-  const [quickRate, setQuickRate] = useState<number>(0);
-  const [quickDiscPercent, setQuickDiscPercent] = useState<number>(0);
+  const [qtyInput, setQtyInput] = useState<string>("1");
+  const [rateInput, setRateInput] = useState<string>("");
+  const [discountInput, setDiscountInput] = useState<string>("");
 
-  // Text fields start blank so placeholders display until user types
   const [customerName, setCustomerName] = useState<string>("");
   const [customerPhone, setCustomerPhone] = useState<string>("");
   const [notes, setNotes] = useState<string>("");
@@ -130,6 +178,21 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     setSalesAgentId(resolvePreferredSalesAgentId(settings));
   }, [settings]);
 
+  useEffect(() => {
+    if (
+      paymentModes.length > 0 &&
+      !paymentModes.some((m) => m.key === paymentMode)
+    ) {
+      setPaymentMode(paymentModes[0].key);
+    }
+  }, [paymentModes, paymentMode]);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = setTimeout(() => setFeedback(null), 3500);
+    return () => clearTimeout(timer);
+  }, [feedback]);
+
   const catalog = useMemo(
     () =>
       externalCatalog && externalCatalog.length > 0
@@ -143,11 +206,25 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     [externalInvoices]
   );
 
+  const selectedItem = useMemo(
+    () => catalog.find((c) => c.id === selectedCatalogId) ?? null,
+    [catalog, selectedCatalogId]
+  );
+
+  const filteredCatalog = useMemo(
+    () => filterCatalogItems(catalog, itemSearchQuery, selectedItem),
+    [catalog, itemSearchQuery, selectedItem]
+  );
+
   useEffect(() => {
     if (!isItemDropdownOpen) {
       setHoveredItemId(null);
+      setHighlightedIndex(-1);
       return;
     }
+
+    setHighlightedIndex(filteredCatalog.length > 0 ? 0 : -1);
+
     const handleOutsideClick = (event: MouseEvent) => {
       if (
         itemPickerRef.current &&
@@ -167,34 +244,38 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
       document.removeEventListener("mousedown", handleOutsideClick);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [isItemDropdownOpen]);
+  }, [isItemDropdownOpen, filteredCatalog.length]);
 
-  const selectedItem = useMemo(
-    () => catalog.find((c) => c.id === selectedCatalogId) ?? null,
-    [catalog, selectedCatalogId]
-  );
+  useEffect(() => {
+    if (
+      isItemDropdownOpen &&
+      highlightedIndex >= 0 &&
+      optionRefs.current[highlightedIndex]
+    ) {
+      optionRefs.current[highlightedIndex]?.scrollIntoView({
+        block: "nearest",
+      });
+    }
+  }, [isItemDropdownOpen, highlightedIndex]);
 
-  const filteredCatalog = useMemo(
-    () => filterCatalogItems(catalog, itemSearchQuery, selectedItem),
-    [catalog, itemSearchQuery, selectedItem]
-  );
-
-  const sellingOptions = useMemo(
-    () => getSellingModeOptions(selectedItem),
-    [selectedItem]
+  const resolvePackUnit = useCallback(
+    (item: InventoryItemRecord | null): SellingUnitMode =>
+      normalizePackUnitMode(getDefaultSellingMode(item), "pcs"),
+    []
   );
 
   useEffect(() => {
-    if (!sellingOptions.some((opt) => opt.mode === selectedSellingMode)) {
-      setSelectedSellingMode(sellingOptions[0]?.mode || "pcs");
+    const normalized = normalizePackUnitMode(selectedSellingMode, "pcs");
+    if (normalized !== selectedSellingMode) {
+      setSelectedSellingMode(normalized);
     }
-  }, [sellingOptions, selectedSellingMode]);
+  }, [selectedSellingMode]);
 
   const activeSellingOption = useMemo(
     () =>
-      sellingOptions.find((opt) => opt.mode === selectedSellingMode) ??
-      sellingOptions[0],
-    [sellingOptions, selectedSellingMode]
+      PACK_UNIT_DEFINITIONS.find((opt) => opt.mode === selectedSellingMode) ??
+      PACK_UNIT_DEFINITIONS[3],
+    [selectedSellingMode]
   );
 
   const selectedItemStock = useMemo(
@@ -202,30 +283,27 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     [selectedItem, warehouseId]
   );
 
-  const computedUnitPrice = useMemo(
+  const selectedItemStockBreakdown = useMemo(
     () =>
-      getComputedUnitPrice(selectedItem, activeSellingOption?.multiplier ?? 1),
-    [selectedItem, activeSellingOption]
+      selectedItem
+        ? getItemUnitBreakdown(selectedItem, selectedItemStock)
+        : null,
+    [selectedItem, selectedItemStock]
   );
 
-  useEffect(() => {
-    setQuickDiscPercent(0);
-    if (!selectedItem) {
-      setQuickRate(0);
-      return;
-    }
-    setQuickRate(computedUnitPrice);
-  }, [selectedItem, computedUnitPrice]);
+  const parsedQty = normalizePositiveQty(qtyInput, 0);
+  const parsedRate = normalizeNonNegativeRate(rateInput);
+  const parsedDisc = normalizeDiscountPercent(discountInput);
 
   const quickLinePreviewTotal = useMemo(
     () =>
       calculateQuickLinePreview({
         hasSelectedItem: Boolean(selectedItem),
-        qty: quickQty,
-        rate: quickRate,
-        discountPercent: quickDiscPercent,
+        qty: parsedQty,
+        rate: parsedRate,
+        discountPercent: parsedDisc,
       }),
-    [selectedItem, quickQty, quickRate, quickDiscPercent]
+    [selectedItem, parsedQty, parsedRate, parsedDisc]
   );
 
   const customerItemHistory = useMemo(
@@ -255,15 +333,21 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   const currencySymbol = settings.billing?.currencySymbol || "Rs.";
   const totalTax = totals.salesTaxAmount + totals.withholdingAmount;
 
-  const resetItemFieldsToBlank = () => {
+  const resetItemFieldsToBlank = useCallback((focusSearch = false) => {
     setSelectedCatalogId("");
+    setEditingLineId(null);
     setItemSearchQuery("");
     setSelectedSellingMode("pcs");
-    setQuickQty(1);
-    setQuickRate(0);
-    setQuickDiscPercent(0);
+    setQtyInput("1");
+    setRateInput("");
+    setDiscountInput("");
     setIsItemDropdownOpen(false);
-  };
+    if (focusSearch) {
+      setTimeout(() => {
+        itemSearchInputRef.current?.focus();
+      }, 10);
+    }
+  }, []);
 
   const handleWarehouseChange = (nextWhId: string) => {
     setWarehouseId(nextWhId);
@@ -278,9 +362,41 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   const handleSelectCatalogItem = (item: InventoryItemRecord) => {
     setSelectedCatalogId(item.id);
     setItemSearchQuery(item.name);
-    setQuickDiscPercent(0);
+    setSelectedSellingMode(resolvePackUnit(item));
     setIsItemDropdownOpen(false);
+    setTimeout(() => {
+      rateInputRef.current?.focus();
+    }, 10);
   };
+
+  const handleEditLine = useCallback(
+    (line: InvoiceLineItem) => {
+      if (locked) return;
+      const matchedCatalogItem =
+        catalog.find((c) => c.id === line.itemId) || null;
+      const validMode = normalizePackUnitMode(line.sellingMode, "pcs");
+      setEditingLineId(line.id);
+      setSelectedCatalogId(line.itemId);
+      setItemSearchQuery(line.name);
+      setSelectedSellingMode(validMode);
+      setQtyInput(String(line.qty || 1));
+      setRateInput(line.unitPrice > 0 ? String(line.unitPrice) : "");
+      setDiscountInput(
+        line.discountPercent > 0 ? String(line.discountPercent) : ""
+      );
+      setIsItemDropdownOpen(false);
+      setTimeout(() => {
+        qtyInputRef.current?.focus();
+      }, 10);
+      if (!matchedCatalogItem) {
+        setFeedback({
+          type: "error",
+          message: `Catalog record for "${line.name}" not found.`,
+        });
+      }
+    },
+    [locked, catalog]
+  );
 
   const handleAddLine = () => {
     if (locked) {
@@ -296,12 +412,36 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     const picked = selectedItem;
     if (!picked) {
       setFeedback({ type: "error", message: "Please select an item first." });
+      itemSearchInputRef.current?.focus();
       return;
     }
 
-    const safeDisc = Number.isFinite(Number(quickDiscPercent))
-      ? Math.min(100, Math.max(0, Number(quickDiscPercent)))
-      : 0;
+    const finalQty = normalizePositiveQty(qtyInput, 0);
+    if (finalQty <= 0) {
+      setFeedback({
+        type: "error",
+        message: "Quantity must be greater than 0.",
+      });
+      qtyInputRef.current?.focus();
+      return;
+    }
+
+    const rateRawTrimmed = rateInput.trim();
+    if (
+      rateRawTrimmed === "" ||
+      Number.isNaN(Number(rateRawTrimmed)) ||
+      Number(rateRawTrimmed) <= 0
+    ) {
+      setFeedback({
+        type: "error",
+        message: "Enter open sale rate greater than 0.",
+      });
+      rateInputRef.current?.focus();
+      return;
+    }
+
+    const finalRate = normalizeNonNegativeRate(rateRawTrimmed);
+    const finalDisc = normalizeDiscountPercent(discountInput);
 
     setLines((prev) =>
       upsertInvoiceLineItem({
@@ -309,21 +449,34 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         item: picked,
         warehouseId,
         settings,
-        qty: quickQty,
-        sellingMode: activeSellingOption?.mode || "pcs",
-        unitPrice: quickRate ?? computedUnitPrice,
-        discountPercent: safeDisc,
+        qty: finalQty,
+        sellingMode: activeSellingOption.mode,
+        unitPrice: finalRate,
+        discountPercent: finalDisc,
+        editingLineId,
       })
     );
 
-    resetItemFieldsToBlank();
-    setFeedback(null);
+    const wasEditing = Boolean(editingLineId);
+    resetItemFieldsToBlank(true);
+    setFeedback({
+      type: "success",
+      message: wasEditing
+        ? `Updated "${picked.name}" in invoice.`
+        : `Added "${picked.name}" to invoice.`,
+    });
   };
 
-  const handleRemoveLine = (lineId: string) => {
-    if (locked) return;
-    setLines((prev) => prev.filter((line) => line.id !== lineId));
-  };
+  const handleRemoveLine = useCallback(
+    (lineId: string) => {
+      if (locked) return;
+      setLines((prev) => prev.filter((line) => line.id !== lineId));
+      if (editingLineId === lineId) {
+        resetItemFieldsToBlank(false);
+      }
+    },
+    [locked, editingLineId, resetItemFieldsToBlank]
+  );
 
   const lineColumns: DataTableColumn<InvoiceLineItem>[] = useMemo(
     () => [
@@ -331,7 +484,12 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         key: "sku",
         header: "SKU",
         align: "center",
-        render: (line) => <span className="font-mono text-[11px]">{line.sku}</span>,
+        widthClass: "w-16",
+        render: (line) => (
+          <span className="font-mono text-[11px] whitespace-nowrap">
+            {line.sku}
+          </span>
+        ),
       },
       {
         key: "name",
@@ -343,8 +501,9 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         key: "urduName",
         header: "Urdu Name",
         align: "center",
+        widthClass: "w-24",
         render: (line) => (
-          <span dir="rtl" className="font-urdu text-sm">
+          <span dir="rtl" className="font-urdu text-sm whitespace-nowrap">
             {line.urduName || "—"}
           </span>
         ),
@@ -353,18 +512,27 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         key: "unit",
         header: "Pack / Unit",
         align: "center",
-        render: (line) => line.unit,
+        widthClass: "w-32",
+        render: (line) => (
+          <span className="text-xs whitespace-nowrap">{line.unit}</span>
+        ),
       },
       {
         key: "qty",
         header: "Qty",
         align: "center",
-        render: (line) => <span className="font-mono tabular-nums">{line.qty}</span>,
+        widthClass: "w-20",
+        render: (line) => (
+          <span className="font-mono tabular-nums font-semibold">
+            {formatCleanNumber(line.qty)}
+          </span>
+        ),
       },
       {
         key: "unitPrice",
         header: "Rate",
         align: "center",
+        widthClass: "w-24",
         render: (line) => (
           <span className="font-mono tabular-nums">
             {line.unitPrice.toLocaleString()}
@@ -375,6 +543,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         key: "discountPercent",
         header: "Disc %",
         align: "center",
+        widthClass: "w-20",
         render: (line) => (
           <span className="font-mono tabular-nums">{line.discountPercent}%</span>
         ),
@@ -383,34 +552,50 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         key: "lineTotal",
         header: "Total",
         align: "center",
+        widthClass: "w-28",
         render: (line) => (
-          <span className="font-mono tabular-nums font-semibold">
+          <span className="font-mono tabular-nums font-bold">
             {line.lineTotal.toLocaleString()}
           </span>
         ),
       },
       {
-        key: "remove",
-        header: "Remove",
+        key: "actions",
+        header: "Actions",
         align: "center",
+        widthClass: "w-20",
         render: (line) => (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              handleRemoveLine(line.id);
-            }}
-            disabled={locked}
-            style={{ color: "var(--sbt-danger)" }}
-            className="inline-flex items-center justify-center p-1 rounded hover:bg-rose-500/10 disabled:opacity-40 cursor-pointer"
-            aria-label="Remove item"
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
           >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
+            <button
+              type="button"
+              onClick={() => handleEditLine(line)}
+              disabled={locked}
+              style={{ color: "var(--sbt-primary)" }}
+              className="inline-flex items-center justify-center p-1 rounded hover:bg-sky-500/10 disabled:opacity-40 cursor-pointer"
+              aria-label="Edit item"
+              title="Edit line"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleRemoveLine(line.id)}
+              disabled={locked}
+              style={{ color: "var(--sbt-danger)" }}
+              className="inline-flex items-center justify-center p-1 rounded hover:bg-rose-500/10 disabled:opacity-40 cursor-pointer"
+              aria-label="Remove item"
+              title="Remove line"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
         ),
       },
     ],
-    [locked]
+    [locked, handleEditLine, handleRemoveLine]
   );
 
   const handleSaveInvoice = (shouldPrint = false) => {
@@ -444,24 +629,43 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
       return;
     }
 
+    const savedInvoice = result.invoice;
+    const receiptData = shouldPrint
+      ? buildThermalReceiptData({
+          invoice: savedInvoice,
+          settings,
+        })
+      : null;
+
     if (result.nextInventoryItems) {
       onInventoryChange?.(result.nextInventoryItems);
     }
-    onInvoiceCreated?.(result.invoice);
+    if (result.auditEntries?.length) {
+      recordInvoiceStockAudit(settings, result.auditEntries, onAuditLogsChange);
+    }
+    onInvoiceCreated?.(savedInvoice);
 
     setFeedback({
       type: "success",
-      message: `Invoice ${result.invoice.invoiceNumber} saved (${currencySymbol} ${result.invoice.totals.grandTotal.toLocaleString()}).`,
+      message: `Invoice ${savedInvoice.invoiceNumber} saved (${currencySymbol} ${(
+        savedInvoice.totals?.grandTotal ?? totals.grandTotal
+      ).toLocaleString()}).`,
     });
 
     setLines([]);
     setCustomerName("");
     setCustomerPhone("");
     setNotes("");
-    resetItemFieldsToBlank();
+    resetItemFieldsToBlank(false);
 
-    if (shouldPrint && typeof window !== "undefined") {
-      window.print();
+    if (shouldPrint && receiptData) {
+      const opened = print80mmReceipt(receiptData);
+      if (!opened) {
+        setFeedback({
+          type: "error",
+          message: "80mm print frame could not be opened.",
+        });
+      }
     }
   };
 
@@ -471,9 +675,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         backgroundColor: "var(--sbt-page-bg)",
         color: "var(--sbt-text-main)",
       }}
-      className="h-full w-full flex flex-col gap-2 overflow-hidden select-none sm:select-auto"
+      className="invoice-screen-ui h-full w-full flex flex-col gap-2 overflow-hidden select-none sm:select-auto"
     >
-      {/* Lock Banner */}
       {locked && (
         <div
           style={{
@@ -492,7 +695,6 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         </div>
       )}
 
-      {/* Feedback Banner */}
       {feedback && (
         <div
           style={{
@@ -526,9 +728,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         </div>
       )}
 
-      {/* Top Split Section: Compact Equal Height 70% Left / 30% Right */}
-      <div className="grid grid-cols-1 lg:grid-cols-10 gap-2 lg:h-[196px] shrink-0">
-        {/* LEFT 70% (7 cols): Voucher & Customer Matrix + High-End Item Bar */}
+      <div className="grid grid-cols-1 lg:grid-cols-10 gap-2 lg:h-[204px] shrink-0">
         <div
           style={{
             backgroundColor: "var(--sbt-card-bg)",
@@ -539,7 +739,6 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         >
           <span className="absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-sky-500/50 via-cyan-400 to-indigo-500/50" />
 
-          {/* 6 Voucher & Customer Controls (3x2) */}
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 items-end">
             <div className="flex flex-col gap-0.5">
               <span
@@ -551,9 +750,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               </span>
               <div
                 style={{
-                  backgroundColor: "var(--sbt-subtle-bg)",
-                  border: "1px solid var(--sbt-border)",
-                  borderRadius: "var(--sbt-input-radius)",
+                  ...getSummaryChipStyle(),
                   color: "var(--sbt-primary)",
                 }}
                 className={`${FIELD_CLASS} px-2.5 flex items-center font-mono font-bold tabular-nums truncate`}
@@ -600,13 +797,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                 value={customerName}
                 onChange={(e) => setCustomerName(e.target.value)}
                 disabled={locked}
-                style={{
-                  backgroundColor: "var(--sbt-input-bg)",
-                  color: "var(--sbt-text-main)",
-                  border: "1px solid var(--sbt-border)",
-                  borderRadius: "var(--sbt-input-radius)",
-                }}
-                className={`${FIELD_CLASS} w-full px-2.5 outline-none focus:border-sky-500/70 focus:ring-1 focus:ring-sky-500/30 disabled:opacity-50`}
+                style={getFieldSurfaceStyle()}
+                className={TEXT_INPUT_CLASS}
               />
             </div>
 
@@ -623,13 +815,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                 value={customerPhone}
                 onChange={(e) => setCustomerPhone(e.target.value)}
                 disabled={locked}
-                style={{
-                  backgroundColor: "var(--sbt-input-bg)",
-                  color: "var(--sbt-text-main)",
-                  border: "1px solid var(--sbt-border)",
-                  borderRadius: "var(--sbt-input-radius)",
-                }}
-                className={`${FIELD_CLASS} w-full px-2.5 font-mono outline-none focus:border-sky-500/70 focus:ring-1 focus:ring-sky-500/30 disabled:opacity-50`}
+                style={getFieldSurfaceStyle()}
+                className={`${TEXT_INPUT_CLASS} font-mono`}
               />
             </div>
 
@@ -642,7 +829,9 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               </span>
               <SelectInput
                 value={paymentMode}
-                onChange={(e) => setPaymentMode(e.target.value as PaymentModeKey)}
+                onChange={(e) =>
+                  setPaymentMode(e.target.value as PaymentModeKey)
+                }
                 disabled={locked}
                 options={paymentModes.map((m) => ({
                   value: m.key,
@@ -663,48 +852,44 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                 value={salesAgentId}
                 onChange={(e) => handleSalesAgentChange(e.target.value)}
                 disabled={locked}
-                options={[
-                  { value: "", label: "Direct Counter" },
-                  ...(settings.salesAgents || []).map((a) => ({
-                    value: a.id,
-                    label: a.name,
-                  })),
-                ]}
+                options={SALES_CHANNEL_DEFINITIONS.map((ch) => ({
+                  value: ch.value,
+                  label: ch.label,
+                }))}
                 className={`${FIELD_CLASS} w-full`}
               />
             </div>
           </div>
 
-          {/* High-End Item Entry Dock */}
           <div
-            style={{
-              backgroundColor: "var(--sbt-subtle-bg)",
-              border: "1px solid var(--sbt-border)",
-              borderRadius: "var(--sbt-input-radius)",
-            }}
+            style={getSummaryChipStyle()}
             className="p-1.5 grid grid-cols-12 gap-1.5 items-end"
           >
-            {/* Searchable Item Name Input */}
             <div
               ref={itemPickerRef}
               className="col-span-12 sm:col-span-4 relative flex flex-col gap-0.5 min-w-0"
             >
-              <div className="flex items-center justify-between text-[10px] px-0.5">
+              <div className="flex items-center justify-between text-[10px] px-0.5 gap-1">
                 <span
                   style={{ color: "var(--sbt-text-muted)" }}
-                  className="font-semibold uppercase tracking-wider"
+                  className="font-semibold uppercase tracking-wider truncate"
                 >
-                  Item Name
+                  {editingLineId ? "Editing Item" : "Item Name"}
                 </span>
                 {selectedItem && (
                   <span
-                    className={`font-mono font-semibold tabular-nums ${
+                    title={
+                      selectedItemStockBreakdown
+                        ? `${formatCleanNumber(selectedItemStockBreakdown.masterUnitsInStock)} Ctn · ${formatCleanNumber(selectedItemStockBreakdown.subUnitsInStock)} Sub`
+                        : undefined
+                    }
+                    className={`font-mono font-semibold tabular-nums truncate ${
                       selectedItemStock > 0
                         ? "text-emerald-400"
                         : "text-rose-400"
                     }`}
                   >
-                    {selectedItemStock} {selectedItem.unit || "pcs"}
+                    {formatCleanNumber(selectedItemStock)} pcs
                   </span>
                 )}
               </div>
@@ -715,9 +900,12 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                   className="h-3.5 w-3.5 left-2 absolute pointer-events-none"
                 />
                 <input
+                  ref={itemSearchInputRef}
                   type="text"
-                  aria-label="Search Item Name or Code"
-                  placeholder="Type item name or code..."
+                  role="combobox"
+                  aria-expanded={isItemDropdownOpen}
+                  aria-label="Search Item Name, Code or Barcode"
+                  placeholder="Type item name, code or barcode..."
                   value={itemSearchQuery}
                   disabled={locked || catalog.length === 0}
                   onFocus={() => setIsItemDropdownOpen(true)}
@@ -743,19 +931,50 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                     }
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && filteredCatalog.length > 0) {
+                    if (e.key === "ArrowDown") {
                       e.preventDefault();
-                      handleSelectCatalogItem(filteredCatalog[0]);
+                      if (!isItemDropdownOpen) {
+                        setIsItemDropdownOpen(true);
+                        return;
+                      }
+                      setHighlightedIndex((prev) =>
+                        filteredCatalog.length === 0
+                          ? -1
+                          : (prev + 1) % filteredCatalog.length
+                      );
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      if (!isItemDropdownOpen) {
+                        setIsItemDropdownOpen(true);
+                        return;
+                      }
+                      setHighlightedIndex((prev) =>
+                        filteredCatalog.length === 0
+                          ? -1
+                          : prev <= 0
+                            ? filteredCatalog.length - 1
+                            : prev - 1
+                      );
+                    } else if (e.key === "Enter") {
+                      e.preventDefault();
+                      if (
+                        isItemDropdownOpen &&
+                        highlightedIndex >= 0 &&
+                        filteredCatalog[highlightedIndex]
+                      ) {
+                        handleSelectCatalogItem(
+                          filteredCatalog[highlightedIndex]
+                        );
+                      } else if (filteredCatalog.length > 0 && !selectedItem) {
+                        handleSelectCatalogItem(filteredCatalog[0]);
+                      } else if (selectedItem) {
+                        handleAddLine();
+                      }
                     } else if (e.key === "Escape") {
                       setIsItemDropdownOpen(false);
                     }
                   }}
-                  style={{
-                    backgroundColor: "var(--sbt-input-bg)",
-                    color: "var(--sbt-text-main)",
-                    border: "1px solid var(--sbt-border)",
-                    borderRadius: "var(--sbt-input-radius)",
-                  }}
+                  style={getFieldSurfaceStyle()}
                   className={`${FIELD_CLASS} w-full pl-7 pr-7 outline-none focus:border-sky-500/70 focus:ring-1 focus:ring-sky-500/30 disabled:opacity-50`}
                 />
                 {itemSearchQuery && !locked && (
@@ -763,7 +982,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                     type="button"
                     aria-label="Clear item search"
                     onClick={() => {
-                      resetItemFieldsToBlank();
+                      resetItemFieldsToBlank(true);
                       setIsItemDropdownOpen(true);
                     }}
                     style={{ color: "var(--sbt-text-muted)" }}
@@ -793,17 +1012,24 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                       No matching item found
                     </div>
                   ) : (
-                    filteredCatalog.map((item) => {
+                    filteredCatalog.map((item, idx) => {
                       const isSelected = item.id === selectedCatalogId;
-                      const isHovered = hoveredItemId === item.id;
+                      const isHovered =
+                        hoveredItemId === item.id || highlightedIndex === idx;
 
                       return (
                         <button
                           key={item.id}
+                          ref={(el) => {
+                            optionRefs.current[idx] = el;
+                          }}
                           type="button"
                           role="option"
                           aria-selected={isSelected}
-                          onMouseEnter={() => setHoveredItemId(item.id)}
+                          onMouseEnter={() => {
+                            setHoveredItemId(item.id);
+                            setHighlightedIndex(idx);
+                          }}
                           onMouseLeave={() => setHoveredItemId(null)}
                           onClick={() => handleSelectCatalogItem(item)}
                           style={{
@@ -859,7 +1085,6 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               )}
             </div>
 
-            {/* Pack / Unit */}
             <div className="col-span-6 sm:col-span-2 flex flex-col gap-0.5 min-w-0">
               <span
                 style={{ color: "var(--sbt-text-muted)" }}
@@ -871,18 +1096,15 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                 aria-label="Selling Unit Mode"
                 value={selectedSellingMode}
                 onChange={(e) =>
-                  setSelectedSellingMode(e.target.value as SellingUnitMode)
+                  setSelectedSellingMode(
+                    normalizePackUnitMode(e.target.value, "pcs")
+                  )
                 }
                 disabled={locked || !selectedItem}
-                style={{
-                  backgroundColor: "var(--sbt-input-bg)",
-                  color: "var(--sbt-text-main)",
-                  border: "1px solid var(--sbt-border)",
-                  borderRadius: "var(--sbt-input-radius)",
-                }}
+                style={getFieldSurfaceStyle()}
                 className={`${FIELD_CLASS} w-full px-1.5 font-medium text-center outline-none focus:border-sky-500/70 disabled:opacity-50`}
               >
-                {sellingOptions.map((opt) => (
+                {PACK_UNIT_DEFINITIONS.map((opt) => (
                   <option key={opt.mode} value={opt.mode}>
                     {opt.label}
                   </option>
@@ -890,7 +1112,6 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               </select>
             </div>
 
-            {/* Qty, Rate, Disc % */}
             <div className="col-span-6 sm:col-span-4 grid grid-cols-3 gap-1.5">
               <div className="flex flex-col gap-0.5 min-w-0">
                 <span
@@ -900,19 +1121,27 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                   Qty
                 </span>
                 <input
+                  ref={qtyInputRef}
                   type="number"
-                  min={1}
+                  inputMode="decimal"
+                  min={0}
+                  step="any"
                   aria-label="Quantity to add"
-                  value={quickQty}
+                  placeholder="1"
+                  value={qtyInput}
                   disabled={locked || !selectedItem}
-                  onChange={(e) => setQuickQty(Number(e.target.value))}
-                  style={{
-                    backgroundColor: "var(--sbt-input-bg)",
-                    color: "var(--sbt-text-main)",
-                    border: "1px solid var(--sbt-border)",
-                    borderRadius: "var(--sbt-input-radius)",
+                  onKeyDown={(e) => {
+                    blockNonPositiveNumericKeys(e, true);
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddLine();
+                    }
                   }}
-                  className={`${FIELD_CLASS} w-full px-1.5 text-center font-mono tabular-nums outline-none focus:border-sky-500/70 focus:ring-1 focus:ring-sky-500/30 disabled:opacity-50`}
+                  onChange={(e) =>
+                    setQtyInput(sanitizeNonNegativeInput(e.target.value, true))
+                  }
+                  className={NUMERIC_INPUT_CLASS}
+                  style={getFieldSurfaceStyle()}
                 />
               </div>
 
@@ -921,23 +1150,30 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                   style={{ color: "var(--sbt-text-muted)" }}
                   className="text-[10px] font-semibold uppercase tracking-wider text-center truncate"
                 >
-                  Rate
+                  Sale Rate
                 </span>
                 <input
+                  ref={rateInputRef}
                   type="number"
+                  inputMode="decimal"
                   min={0}
                   step="any"
-                  aria-label="Unit Rate"
-                  value={quickRate}
+                  aria-label="Open Sale Rate"
+                  placeholder="0"
+                  value={rateInput}
                   disabled={locked || !selectedItem}
-                  onChange={(e) => setQuickRate(Number(e.target.value))}
-                  style={{
-                    backgroundColor: "var(--sbt-input-bg)",
-                    color: "var(--sbt-text-main)",
-                    border: "1px solid var(--sbt-border)",
-                    borderRadius: "var(--sbt-input-radius)",
+                  onKeyDown={(e) => {
+                    blockNonPositiveNumericKeys(e, true);
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddLine();
+                    }
                   }}
-                  className={`${FIELD_CLASS} w-full px-1.5 text-center font-mono tabular-nums outline-none focus:border-sky-500/70 focus:ring-1 focus:ring-sky-500/30 disabled:opacity-50`}
+                  onChange={(e) =>
+                    setRateInput(sanitizeNonNegativeInput(e.target.value, true))
+                  }
+                  className={NUMERIC_INPUT_CLASS}
+                  style={getFieldSurfaceStyle()}
                 />
               </div>
 
@@ -950,43 +1186,42 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                 </span>
                 <input
                   type="number"
+                  inputMode="decimal"
                   min={0}
                   max={100}
+                  step="any"
                   aria-label="Discount Percent"
-                  value={quickDiscPercent}
+                  placeholder="0"
+                  value={discountInput}
                   disabled={locked || !selectedItem}
+                  onKeyDown={(e) => {
+                    blockNonPositiveNumericKeys(e, true);
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddLine();
+                    }
+                  }}
                   onChange={(e) => {
-                    const raw = e.target.value;
-                    if (raw === "") {
-                      setQuickDiscPercent(0);
+                    const sanitized = sanitizeNonNegativeInput(
+                      e.target.value,
+                      true
+                    );
+                    if (sanitized === "") {
+                      setDiscountInput("");
                       return;
                     }
-                    const parsed = Number(raw);
-                    setQuickDiscPercent(
-                      Number.isFinite(parsed)
-                        ? Math.min(100, Math.max(0, parsed))
-                        : 0
-                    );
+                    const num = Number(sanitized);
+                    setDiscountInput(num > 100 ? "100" : sanitized);
                   }}
-                  style={{
-                    backgroundColor: "var(--sbt-input-bg)",
-                    color: "var(--sbt-text-main)",
-                    border: "1px solid var(--sbt-border)",
-                    borderRadius: "var(--sbt-input-radius)",
-                  }}
-                  className={`${FIELD_CLASS} w-full px-1.5 text-center font-mono tabular-nums outline-none focus:border-sky-500/70 focus:ring-1 focus:ring-sky-500/30 disabled:opacity-50`}
+                  className={NUMERIC_INPUT_CLASS}
+                  style={getFieldSurfaceStyle()}
                 />
               </div>
             </div>
 
-            {/* Line Amount Preview + Add Action */}
             <div className="col-span-12 sm:col-span-2 flex flex-col gap-0.5 min-w-0">
               <div
-                style={{
-                  backgroundColor: "var(--sbt-input-bg)",
-                  border: "1px solid var(--sbt-border)",
-                  borderRadius: "var(--sbt-input-radius)",
-                }}
+                style={getFieldSurfaceStyle()}
                 className="h-4 px-1.5 flex items-center justify-between text-[10px]"
               >
                 <span style={{ color: "var(--sbt-text-muted)" }}>Amt</span>
@@ -994,20 +1229,37 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                   {quickLinePreviewTotal.toLocaleString()}
                 </span>
               </div>
-              <ActionButton
-                variant="primary"
-                onClick={handleAddLine}
-                disabled={locked || !selectedItem}
-                icon={<Plus className="h-3.5 w-3.5" />}
-                className={`${FIELD_CLASS} w-full justify-center px-2 font-semibold`}
-              >
-                <span>Add</span>
-              </ActionButton>
+              <div className="flex items-center gap-1">
+                <ActionButton
+                  type="button"
+                  variant="primary"
+                  onClick={handleAddLine}
+                  disabled={locked || !selectedItem}
+                  icon={<Plus className="h-3.5 w-3.5" />}
+                  className={`${FIELD_CLASS} flex-1 justify-center px-2 font-semibold`}
+                >
+                  <span>{editingLineId ? "Update" : "Add"}</span>
+                </ActionButton>
+                {editingLineId && (
+                  <button
+                    type="button"
+                    onClick={() => resetItemFieldsToBlank(true)}
+                    aria-label="Cancel edit"
+                    title="Cancel line edit"
+                    style={{
+                      ...getFieldSurfaceStyle(),
+                      color: "var(--sbt-text-muted)",
+                    }}
+                    className={`${FIELD_CLASS} px-1.5 inline-flex items-center justify-center hover:text-white cursor-pointer`}
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
 
-        {/* RIGHT 30% (3 cols): Equal-Height Last 2 Months Customer Item History */}
         <div
           style={{
             backgroundColor: "var(--sbt-card-bg)",
@@ -1031,11 +1283,10 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
             {customerName.trim().length > 0 && selectedItem && (
               <span
                 style={{
-                  backgroundColor: "var(--sbt-subtle-bg)",
-                  border: "1px solid var(--sbt-border)",
+                  ...getSummaryChipStyle(),
                   color: "var(--sbt-text-muted)",
                 }}
-                className="px-1.5 py-0.5 rounded font-mono text-[10px] tabular-nums shrink-0"
+                className="px-1.5 py-0.5 font-mono text-[10px] tabular-nums shrink-0"
               >
                 {customerItemHistory.length}
               </span>
@@ -1063,7 +1314,9 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               >
                 <span className="text-[11px] font-medium">
                   No history for{" "}
-                  <strong className="text-slate-200">{selectedItem.name}</strong>
+                  <strong className="text-slate-200">
+                    {selectedItem.name}
+                  </strong>
                 </span>
                 <span className="text-[10px] opacity-70 mt-0.5">
                   No purchases by {customerName.trim()} in last 2 months.
@@ -1080,10 +1333,18 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                   className="sticky top-0 z-10 text-[9px] uppercase tracking-wider"
                 >
                   <tr>
-                    <th className="py-1 px-2 font-semibold text-center">Date</th>
-                    <th className="py-1 px-2 font-semibold text-center">Qty</th>
-                    <th className="py-1 px-2 font-semibold text-center">Rate</th>
-                    <th className="py-1 px-2 font-semibold text-center">Use</th>
+                    <th className="py-1 px-2 font-semibold text-center">
+                      Date
+                    </th>
+                    <th className="py-1 px-2 font-semibold text-center">
+                      Qty
+                    </th>
+                    <th className="py-1 px-2 font-semibold text-center">
+                      Rate
+                    </th>
+                    <th className="py-1 px-2 font-semibold text-center">
+                      Use
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1097,7 +1358,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                         {formatHistoryDate(entry.dateIso)}
                       </td>
                       <td className="py-1 px-2 font-mono tabular-nums text-emerald-400 text-center align-middle whitespace-nowrap">
-                        {entry.qty}{" "}
+                        {formatCleanNumber(entry.qty)}{" "}
                         <span
                           style={{ color: "var(--sbt-text-muted)" }}
                           className="text-[9px]"
@@ -1112,15 +1373,19 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            setQuickRate(entry.unitPrice);
-                            setQuickDiscPercent(entry.discountPercent || 0);
+                            setRateInput(String(entry.unitPrice));
+                            setDiscountInput(
+                              entry.discountPercent > 0
+                                ? String(entry.discountPercent)
+                                : ""
+                            );
+                            rateInputRef.current?.focus();
                           }}
                           style={{
-                            backgroundColor: "var(--sbt-subtle-bg)",
-                            border: "1px solid var(--sbt-border)",
+                            ...getSummaryChipStyle(),
                             color: "var(--sbt-primary)",
                           }}
-                          className="px-1.5 py-0.5 rounded text-[10px] font-semibold hover:opacity-90 cursor-pointer"
+                          className="px-1.5 py-0.5 text-[10px] font-semibold hover:opacity-90 cursor-pointer"
                         >
                           Use
                         </button>
@@ -1134,19 +1399,19 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         </div>
       </div>
 
-      {/* Bottom Invoice Line Items Table Powered by DataTable */}
       <div className="flex-1 min-h-0 flex flex-col">
         <DataTable
           columns={lineColumns}
           data={lines}
           getRowKey={(line) => line.id}
+          onRowClick={handleEditLine}
           zebra
+          compact
           maxHeightClass="h-full"
           emptyMessage="Invoice Line Items Empty — Search item above, choose pack/qty/rate, and click Add to build the bill."
         />
       </div>
 
-      {/* Bottom Summary & Save Actions Dock */}
       <div
         style={{
           backgroundColor: "var(--sbt-card-bg)",
@@ -1161,22 +1426,13 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
           value={notes}
           onChange={(e) => setNotes(e.target.value)}
           disabled={locked}
-          style={{
-            backgroundColor: "var(--sbt-input-bg)",
-            color: "var(--sbt-text-main)",
-            border: "1px solid var(--sbt-border)",
-            borderRadius: "var(--sbt-input-radius)",
-          }}
-          className={`${FIELD_CLASS} flex-1 min-w-[200px] max-w-sm px-2.5 outline-none focus:border-sky-500/70 focus:ring-1 focus:ring-sky-500/30 disabled:opacity-50`}
+          style={getFieldSurfaceStyle()}
+          className={`${TEXT_INPUT_CLASS} flex-1 min-w-[200px] max-w-sm`}
         />
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <div
-            style={{
-              backgroundColor: "var(--sbt-subtle-bg)",
-              border: "1px solid var(--sbt-border)",
-              borderRadius: "var(--sbt-input-radius)",
-            }}
+            style={getSummaryChipStyle()}
             className="h-8 px-2.5 flex items-center gap-1.5"
           >
             <span style={{ color: "var(--sbt-text-muted)" }}>Subtotal</span>
@@ -1186,11 +1442,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
           </div>
 
           <div
-            style={{
-              backgroundColor: "var(--sbt-subtle-bg)",
-              border: "1px solid var(--sbt-border)",
-              borderRadius: "var(--sbt-input-radius)",
-            }}
+            style={getSummaryChipStyle()}
             className="h-8 px-2.5 flex items-center gap-1.5"
           >
             <span style={{ color: "var(--sbt-text-muted)" }}>Discount</span>
@@ -1202,11 +1454,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
           </div>
 
           <div
-            style={{
-              backgroundColor: "var(--sbt-subtle-bg)",
-              border: "1px solid var(--sbt-border)",
-              borderRadius: "var(--sbt-input-radius)",
-            }}
+            style={getSummaryChipStyle()}
             className="h-8 px-2.5 flex items-center gap-1.5"
           >
             <span style={{ color: "var(--sbt-text-muted)" }}>Tax</span>
@@ -1236,6 +1484,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
 
           <div className="flex items-center gap-1.5">
             <ActionButton
+              type="button"
               variant="secondary"
               onClick={() => handleSaveInvoice(true)}
               disabled={locked}
@@ -1246,6 +1495,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
             </ActionButton>
 
             <ActionButton
+              type="button"
               variant="primary"
               onClick={() => handleSaveInvoice(false)}
               disabled={locked}

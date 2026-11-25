@@ -135,7 +135,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
           color: "var(--sbt-navbar-text)",
           borderBottom: "1px solid var(--sbt-navbar-border)",
         }}
-        className="sticky top-0 z-40 w-full overflow-hidden backdrop-blur-md"
+        className="print:hidden sticky top-0 z-40 w-full overflow-hidden backdrop-blur-md"
       >
         <div
           style={{
