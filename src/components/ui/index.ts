@@ -18,3 +18,4 @@ export { FilterTabs, type FilterTabOption } from "./FilterTabs";
 export { ModalDialog } from "./ModalDialog";
 export { ToolbarRow } from "./ToolbarRow";
 export { KeyValueSummary, type SummaryLineItem } from "./KeyValueSummary";
+export type { SelectOptionItem } from "./FormField";

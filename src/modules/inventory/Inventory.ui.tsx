@@ -1,37 +1,65 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
+  ArrowDownUp,
+  ArrowLeftRight,
   Boxes,
   Check,
-  CheckCircle2,
   ChevronDown,
+  ClipboardList,
   Coins,
+  Download,
+  Eye,
   Filter,
+  History,
   Layers,
   Lock,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
-  Search,
   Trash2,
-  Warehouse,
+  X,
 } from "lucide-react";
-import { DataTable, type DataTableColumn } from "@/components/ui";
+import {
+  ActionButton,
+  DataTable,
+  SearchBar,
+  SearchSelectDropdown,
+  SelectInput,
+  TextInput,
+  type DataTableColumn,
+  type DropdownOption,
+  type SelectOptionItem,
+} from "@/components/ui";
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
 import { ErpSettingsState } from "@/types/erp.types";
 import {
   adjustItemStockWithUnits,
+  buildAuditLedgerCsv,
+  buildInventoryCsv,
   calculateInventorySummary,
+  deleteInventoryItem,
   filterInventoryItems,
   formatCleanNumber,
+  formatHierarchicalStockLabel,
   formatItemNumber,
   getItemsFromSettings,
   getItemTotalStock,
   getItemUnitBreakdown,
+  getNextAvailableItemNumber,
   getUniqueInventoryCategories,
+  InventoryAdjustmentType,
+  InventoryAuditEntry,
+  InventoryAuditMovementType,
   InventoryItemRecord,
+  InventorySortDirection,
+  InventorySortField,
+  InventoryStockFilterMode,
+  transferItemStockBetweenWarehouses,
   upsertInventoryItem,
 } from "./Inventory.logic";
 
@@ -40,19 +68,7 @@ interface InventoryUiProps {
   items?: InventoryItemRecord[];
   selectedWarehouseId?: string;
   onItemsChange?: (nextItems: InventoryItemRecord[]) => void;
-}
-
-interface ErpSelectOption {
-  value: string;
-  label: string;
-}
-
-interface ErpSelectProps {
-  value: string;
-  options: ErpSelectOption[];
-  placeholder: string;
-  ariaLabel: string;
-  onChange: (nextValue: string) => void;
+  onAuditLogsChange?: (nextLogs: InventoryAuditEntry[]) => void;
 }
 
 interface InventoryTableRow {
@@ -61,21 +77,14 @@ interface InventoryTableRow {
   index: number;
 }
 
-const BOX_STYLE: React.CSSProperties = {
-  backgroundColor: "var(--sbt-input-bg)",
-  color: "var(--sbt-text-main)",
-  border: "1px solid var(--sbt-border)",
-  borderRadius: "var(--sbt-input-radius)",
-  height: "36px",
-  minHeight: "36px",
-  maxHeight: "36px",
-  lineHeight: "34px",
-  width: "100%",
-  boxSizing: "border-box",
-};
+type ActiveToolDrawer = "NONE" | "ADD_ITEM" | "ADJUST" | "TRANSFER" | "FILTER";
+type ActiveMainTab = "CATALOG" | "AUDIT_LOG";
+type AuditMovementFilter = "ALL" | InventoryAuditMovementType;
+
+const AUDIT_STORAGE_KEY = "sbt_inventory_audit_log_v1";
 
 const INPUT_CLASS =
-  "px-3 text-xs tabular-nums outline-none transition-colors focus:border-[var(--sbt-primary)] [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none";
+  "tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none";
 
 const PANEL_STYLE: React.CSSProperties = {
   backgroundColor: "var(--sbt-card-bg)",
@@ -83,161 +92,81 @@ const PANEL_STYLE: React.CSSProperties = {
   borderRadius: "var(--sbt-card-radius)",
 };
 
-function getToggleButtonStyle(active: boolean): React.CSSProperties {
-  return {
-    backgroundColor: active ? "var(--sbt-primary)" : "var(--sbt-card-bg)",
-    color: active ? "var(--sbt-primary-text, #ffffff)" : "var(--sbt-text-main)",
-    border: `1px solid ${active ? "var(--sbt-primary)" : "var(--sbt-border)"}`,
-    borderRadius: "var(--sbt-input-radius)",
-  };
+function blockNonPositiveNumericKeys(
+  e: React.KeyboardEvent<HTMLInputElement>,
+  allowDecimal = false
+) {
+  const blocked = allowDecimal ? ["-", "+", "e", "E"] : ["-", "+", ".", "e", "E"];
+  if (blocked.includes(e.key)) {
+    e.preventDefault();
+  }
 }
 
-const ErpSelect: React.FC<ErpSelectProps> = ({
-  value,
-  options,
-  placeholder,
-  ariaLabel,
-  onChange,
-}) => {
-  const [open, setOpen] = useState(false);
-  const [hoveredValue, setHoveredValue] = useState<string | null>(null);
-  const containerRef = useRef<HTMLDivElement | null>(null);
+function sanitizeNonNegativeInput(raw: string, allowDecimal = false): string {
+  if (raw === "") return "";
+  if (!allowDecimal) {
+    const cleaned = raw.replace(/[^0-9]/g, "");
+    if (!cleaned) return "";
+    const num = Number(cleaned);
+    return Number.isFinite(num) && num >= 0 ? cleaned : "";
+  }
 
-  const selectedOption = useMemo(
-    () => options.find((opt) => opt.value === value) || null,
-    [options, value]
-  );
+  const stripped = raw.replace(/[^0-9.]/g, "");
+  if (!stripped) return "";
+  const firstDotIndex = stripped.indexOf(".");
+  const normalized =
+    firstDotIndex === -1
+      ? stripped
+      : stripped.slice(0, firstDotIndex + 1) +
+        stripped.slice(firstDotIndex + 1).replace(/\./g, "");
 
-  useEffect(() => {
-    if (!open) {
-      setHoveredValue(null);
-      return;
-    }
+  if (normalized === ".") return "0.";
+  const num = Number(normalized);
+  if (!Number.isFinite(num) || num < 0) return "";
+  return normalized;
+}
 
-    const handlePointerOutside = (e: MouseEvent) => {
-      if (
-        containerRef.current &&
-        !containerRef.current.contains(e.target as Node)
-      ) {
-        setOpen(false);
-      }
-    };
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setOpen(false);
-      }
-    };
-
-    document.addEventListener("mousedown", handlePointerOutside);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerOutside);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
-
-  return (
-    <div ref={containerRef} className="relative w-full min-w-0">
-      <button
-        type="button"
-        aria-label={ariaLabel}
-        aria-expanded={open}
-        onClick={() => setOpen((prev) => !prev)}
-        style={{
-          ...BOX_STYLE,
-          borderColor: open ? "var(--sbt-primary)" : "var(--sbt-border)",
-          color: selectedOption
-            ? "var(--sbt-text-main)"
-            : "var(--sbt-text-muted)",
-        }}
-        className="px-3 text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors"
-      >
-        <span className="truncate font-medium">
-          {selectedOption ? selectedOption.label : placeholder}
-        </span>
-        <ChevronDown
-          style={{ color: "var(--sbt-text-muted)" }}
-          className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
-            open ? "rotate-180" : ""
-          }`}
-        />
-      </button>
-
-      {open && (
-        <div
-          role="listbox"
-          aria-label={ariaLabel}
-          style={{
-            backgroundColor: "var(--sbt-card-bg)",
-            border: "1px solid var(--sbt-border)",
-            borderRadius: "var(--sbt-input-radius)",
-            boxShadow: "0 10px 25px rgba(0, 0, 0, 0.28)",
-          }}
-          className="absolute left-0 right-0 top-[40px] z-30 max-h-48 overflow-y-auto p-1 space-y-0.5"
-        >
-          {options.length === 0 ? (
-            <div
-              style={{ color: "var(--sbt-text-muted)" }}
-              className="px-3 py-2 text-xs text-center"
-            >
-              No options available
-            </div>
-          ) : (
-            options.map((opt) => {
-              const isSelected = opt.value === value;
-              const isHovered = hoveredValue === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  onMouseEnter={() => setHoveredValue(opt.value)}
-                  onMouseLeave={() => setHoveredValue(null)}
-                  onClick={() => {
-                    onChange(opt.value);
-                    setOpen(false);
-                  }}
-                  style={{
-                    backgroundColor: isSelected
-                      ? "var(--sbt-primary)"
-                      : isHovered
-                        ? "var(--sbt-subtle-bg)"
-                        : "transparent",
-                    color: isSelected
-                      ? "var(--sbt-primary-text, #ffffff)"
-                      : "var(--sbt-text-main)",
-                    border:
-                      !isSelected && isHovered
-                        ? "1px solid var(--sbt-primary)"
-                        : "1px solid transparent",
-                    borderRadius: "var(--sbt-input-radius)",
-                  }}
-                  className="w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
-                >
-                  <span className="truncate font-medium">{opt.label}</span>
-                  {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
-                </button>
-              );
-            })
-          )}
-        </div>
-      )}
-    </div>
-  );
-};
-
-const MASTER_UNIT_OPTIONS: ErpSelectOption[] = [
+const MASTER_UNIT_OPTIONS: SelectOptionItem[] = [
   { value: "Carton", label: "Carton" },
   { value: "Sack", label: "Sack" },
+  { value: "Bundle", label: "Bundle" },
 ];
 
-const SUB_UNIT_OPTIONS: ErpSelectOption[] = [
+const SUB_UNIT_OPTIONS: SelectOptionItem[] = [
   { value: "Box", label: "Box" },
   { value: "Dozen", label: "Dozen" },
   { value: "Jar", label: "Jar" },
+  { value: "Pack", label: "Pack" },
   { value: "Sack", label: "Sack" },
+];
+
+const ADJUSTMENT_MODE_OPTIONS: SelectOptionItem[] = [
+  { value: "STOCK_IN", label: "Stock In (+)" },
+  { value: "STOCK_OUT", label: "Stock Out (-)" },
+  { value: "DAMAGE", label: "Damage / Expiry" },
+  { value: "CYCLE_COUNT", label: "Physical Count" },
+];
+
+const SORT_OPTIONS: SelectOptionItem[] = [
+  { value: "sku:asc", label: "Sort: Item No (01 → 99)" },
+  { value: "name:asc", label: "Sort: Name (A → Z)" },
+  { value: "stock:desc", label: "Sort: Highest Stock First" },
+  { value: "stock:asc", label: "Sort: Lowest Stock First" },
+  { value: "valuation:desc", label: "Sort: Highest Value First" },
+  { value: "costPrice:desc", label: "Sort: Highest Cost First" },
+];
+
+const AUDIT_TYPE_OPTIONS: SelectOptionItem[] = [
+  { value: "ALL", label: "All Movements" },
+  { value: "STOCK_IN", label: "Stock In (+)" },
+  { value: "STOCK_OUT", label: "Stock Out (-)" },
+  { value: "TRANSFER_OUT", label: "Transfer Out" },
+  { value: "TRANSFER_IN", label: "Transfer In" },
+  { value: "DAMAGE", label: "Damage / Write-off" },
+  { value: "CYCLE_COUNT", label: "Physical Count" },
+  { value: "OPENING", label: "Opening Stock" },
+  { value: "ITEM_UPDATED", label: "Item Updated" },
+  { value: "ITEM_DELETED", label: "Item Deleted" },
 ];
 
 export const InventoryUi: React.FC<InventoryUiProps> = ({
@@ -245,6 +174,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   items: externalItems,
   selectedWarehouseId = "ALL",
   onItemsChange,
+  onAuditLogsChange,
 }) => {
   const [localItems, setLocalItems] = useState<InventoryItemRecord[]>(() =>
     externalItems && externalItems.length > 0
@@ -252,11 +182,51 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       : getItemsFromSettings(settings)
   );
 
+  const [auditLogs, setAuditLogs] = useState<InventoryAuditEntry[]>(() => {
+    const settingsLogs = (
+      settings as ErpSettingsState & {
+        inventoryAuditLog?: InventoryAuditEntry[];
+      }
+    ).inventoryAuditLog;
+    if (Array.isArray(settingsLogs) && settingsLogs.length > 0) {
+      return settingsLogs;
+    }
+    if (typeof window === "undefined") return [];
+    try {
+      const raw = window.localStorage.getItem(AUDIT_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+
   useEffect(() => {
     if (externalItems) {
       setLocalItems(externalItems);
     }
   }, [externalItems]);
+
+  const persistAuditLogs = useCallback(
+    (next: InventoryAuditEntry[]) => {
+      setAuditLogs(next);
+      onAuditLogsChange?.(next);
+      if (typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem(AUDIT_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+    },
+    [onAuditLogsChange]
+  );
+
+  const appendAuditLogs = (entries?: InventoryAuditEntry[]) => {
+    if (!entries || entries.length === 0) return;
+    const next = [...entries, ...auditLogs].slice(0, 300);
+    persistAuditLogs(next);
+  };
 
   const items = externalItems ?? localItems;
   const locked = isPaidServiceLocked(settings);
@@ -266,50 +236,92 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     return list.filter((w) => w && w.isActive !== false);
   }, [settings.warehouses]);
 
-  const warehouseOptions: ErpSelectOption[] = useMemo(() => {
+  const warehouseOptions: SelectOptionItem[] = useMemo(() => {
     if (warehouses.length > 0) {
       return warehouses.map((w) => ({ value: w.id, label: w.name }));
     }
     return [{ value: "wh-main", label: "Main Warehouse" }];
   }, [warehouses]);
 
+  const ledgerWarehouseOptions: SelectOptionItem[] = useMemo(
+    () => [{ value: "ALL", label: "All Warehouses" }, ...warehouseOptions],
+    [warehouseOptions]
+  );
+
   const defaultWhId =
     selectedWarehouseId && selectedWarehouseId !== "ALL"
       ? selectedWarehouseId
       : warehouseOptions[0]?.value || "wh-main";
 
-  const [showItemForm, setShowItemForm] = useState(false);
-  const [showUpdateStock, setShowUpdateStock] = useState(false);
-  const [showFilters, setShowFilters] = useState(false);
+  const [activeTab, setActiveTab] = useState<ActiveMainTab>("CATALOG");
+  const [activeDrawer, setActiveDrawer] = useState<ActiveToolDrawer>("NONE");
   const [editingItemId, setEditingItemId] = useState<string | undefined>(
     undefined
   );
 
+  // Audit Ledger filter state
+  const [auditTypeFilter, setAuditTypeFilter] =
+    useState<AuditMovementFilter>("ALL");
+  const [auditWhFilter, setAuditWhFilter] = useState<string>("ALL");
+  const [confirmClearAuditOpen, setConfirmClearAuditOpen] = useState(false);
+
+  // Add / Edit Item fields
   const [name, setName] = useState("");
   const [urduName, setUrduName] = useState("");
   const [category, setCategory] = useState("");
+  const [barcode, setBarcode] = useState("");
   const [masterUnit, setMasterUnit] = useState("");
   const [subUnit, setSubUnit] = useState("");
   const [subUnitQty, setSubUnitQty] = useState("");
   const [innerQty, setInnerQty] = useState("");
   const [costPrice, setCostPrice] = useState("");
+  const [reorderLevel, setReorderLevel] = useState("10");
+  const [openingCartons, setOpeningCartons] = useState("");
 
+  // Filter & Sort fields
   const [filterSearch, setFilterSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("ALL");
-  const [stockFilter, setStockFilter] = useState<"ALL" | "LOW" | "OUT">("ALL");
+  const [stockFilter, setStockFilter] =
+    useState<InventoryStockFilterMode>("ALL");
+  const [sortOption, setSortOption] = useState("sku:asc");
 
+  // Update Stock fields
   const [adjustSearch, setAdjustSearch] = useState("");
   const [adjustItemId, setAdjustItemId] = useState("");
   const [adjustDropdownOpen, setAdjustDropdownOpen] = useState(false);
   const [hoveredAdjustItemId, setHoveredAdjustItemId] = useState<string | null>(
     null
   );
+  const [highlightedAdjustIndex, setHighlightedAdjustIndex] =
+    useState<number>(-1);
   const adjustContainerRef = useRef<HTMLDivElement | null>(null);
+  const adjustOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
   const [adjustWhId, setAdjustWhId] = useState(defaultWhId);
+  const [adjustMode, setAdjustMode] =
+    useState<InventoryAdjustmentType>("STOCK_IN");
   const [adjustCartonDelta, setAdjustCartonDelta] = useState("");
   const [adjustSubUnitDelta, setAdjustSubUnitDelta] = useState("");
+  const [adjustLoosePcsDelta, setAdjustLoosePcsDelta] = useState("");
+  const [adjustExactCountPcs, setAdjustExactCountPcs] = useState("");
+  const [adjustReason, setAdjustReason] = useState("");
 
+  // Warehouse Transfer fields
+  const [transferSearch, setTransferSearch] = useState("");
+  const [transferItemId, setTransferItemId] = useState("");
+  const [transferFromWhId, setTransferFromWhId] = useState(defaultWhId);
+  const [transferToWhId, setTransferToWhId] = useState(() => {
+    const second = warehouseOptions.find((w) => w.value !== defaultWhId);
+    return second?.value || warehouseOptions[0]?.value || "wh-main";
+  });
+  const [transferCartons, setTransferCartons] = useState("");
+  const [transferSubUnits, setTransferSubUnits] = useState("");
+  const [transferLoosePcs, setTransferLoosePcs] = useState("");
+  const [transferReason, setTransferReason] = useState("");
+
+  // Row selection, Live Inspector Modal & Delete Confirmation
   const [activeRowId, setActiveRowId] = useState<string | null>(null);
+  const [inspectedItemId, setInspectedItemId] = useState<string | null>(null);
   const [pendingDeleteItem, setPendingDeleteItem] =
     useState<InventoryItemRecord | null>(null);
 
@@ -318,19 +330,38 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     message: string;
   } | null>(null);
 
+  const inspectedItem = useMemo(
+    () => items.find((it) => it.id === inspectedItemId) || null,
+    [items, inspectedItemId]
+  );
+
   useEffect(() => {
     if (selectedWarehouseId && selectedWarehouseId !== "ALL") {
       setAdjustWhId(selectedWarehouseId);
-    } else if (!adjustWhId && warehouseOptions[0]?.value) {
+      setTransferFromWhId(selectedWarehouseId);
+      if (transferToWhId === selectedWarehouseId) {
+        const alt = warehouseOptions.find(
+          (w) => w.value !== selectedWarehouseId
+        );
+        if (alt) setTransferToWhId(alt.value);
+      }
+    } else if (
+      warehouseOptions.length > 0 &&
+      !warehouseOptions.some((w) => w.value === adjustWhId)
+    ) {
       setAdjustWhId(warehouseOptions[0].value);
     }
-  }, [selectedWarehouseId, warehouseOptions, adjustWhId]);
+  }, [selectedWarehouseId, warehouseOptions, adjustWhId, transferToWhId]);
 
   useEffect(() => {
     if (!adjustDropdownOpen) {
       setHoveredAdjustItemId(null);
+      setHighlightedAdjustIndex(-1);
       return;
     }
+
+    setHighlightedAdjustIndex((prev) => (prev >= 0 ? prev : 0));
+
     const handlePointerOutside = (e: MouseEvent) => {
       if (
         adjustContainerRef.current &&
@@ -339,11 +370,14 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         setAdjustDropdownOpen(false);
       }
     };
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.stopPropagation();
         setAdjustDropdownOpen(false);
       }
     };
+
     document.addEventListener("mousedown", handlePointerOutside);
     document.addEventListener("keydown", handleKeyDown);
     return () => {
@@ -353,8 +387,20 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   }, [adjustDropdownOpen]);
 
   useEffect(() => {
+    if (
+      adjustDropdownOpen &&
+      highlightedAdjustIndex >= 0 &&
+      adjustOptionRefs.current[highlightedAdjustIndex]
+    ) {
+      adjustOptionRefs.current[highlightedAdjustIndex]?.scrollIntoView({
+        block: "nearest",
+      });
+    }
+  }, [adjustDropdownOpen, highlightedAdjustIndex]);
+
+  useEffect(() => {
     if (!feedback) return;
-    const timer = setTimeout(() => setFeedback(null), 2000);
+    const timer = setTimeout(() => setFeedback(null), 2800);
     return () => clearTimeout(timer);
   }, [feedback]);
 
@@ -363,25 +409,68 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     onItemsChange?.(next);
   };
 
-  const resetFormFields = () => {
+  const resetFormFields = useCallback(() => {
     setEditingItemId(undefined);
     setName("");
     setUrduName("");
     setCategory("");
+    setBarcode("");
     setMasterUnit("");
     setSubUnit("");
     setSubUnitQty("");
     setInnerQty("");
     setCostPrice("");
-  };
+    setReorderLevel("10");
+    setOpeningCartons("");
+  }, []);
 
   const resetAllFilters = () => {
     setFilterSearch("");
     setSelectedCategory("ALL");
     setStockFilter("ALL");
+    setSortOption("sku:asc");
   };
 
-  const categoryOptions: ErpSelectOption[] = useMemo(() => {
+  const activeFilterChips = useMemo(() => {
+    const chips: { key: string; label: string; onClear: () => void }[] = [];
+    if (filterSearch.trim()) {
+      chips.push({
+        key: "search",
+        label: `Search: "${filterSearch.trim()}"`,
+        onClear: () => setFilterSearch(""),
+      });
+    }
+    if (selectedCategory !== "ALL") {
+      chips.push({
+        key: "category",
+        label: `Category: ${selectedCategory}`,
+        onClear: () => setSelectedCategory("ALL"),
+      });
+    }
+    if (stockFilter !== "ALL") {
+      chips.push({
+        key: "stock",
+        label:
+          stockFilter === "LOW" ? "Status: Low Stock" : "Status: Out of Stock",
+        onClear: () => setStockFilter("ALL"),
+      });
+    }
+    if (sortOption !== "sku:asc") {
+      const sortLabel =
+        SORT_OPTIONS.find((opt) => opt.value === sortOption)?.label ||
+        sortOption;
+      chips.push({
+        key: "sort",
+        label: sortLabel,
+        onClear: () => setSortOption("sku:asc"),
+      });
+    }
+    return chips;
+  }, [filterSearch, selectedCategory, stockFilter, sortOption]);
+
+  const activeFilterCount = activeFilterChips.length;
+
+  const categoryOptions: SelectOptionItem[] = useMemo(() => {
     const unique = getUniqueInventoryCategories(items);
     return [
       { value: "ALL", label: "All Categories" },
@@ -394,6 +483,14 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     [items, selectedWarehouseId]
   );
 
+  const [sortBy, sortDir] = useMemo(() => {
+    const [field, dir] = sortOption.split(":");
+    return [
+      (field || "sku") as InventorySortField,
+      (dir || "asc") as InventorySortDirection,
+    ];
+  }, [sortOption]);
+
   const filteredItems = useMemo(
     () =>
       filterInventoryItems(items, {
@@ -401,19 +498,130 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         category: selectedCategory,
         stockFilter,
         selectedWarehouseId,
+        sortBy,
+        sortDir,
       }),
-    [items, filterSearch, selectedCategory, stockFilter, selectedWarehouseId]
+    [
+      items,
+      filterSearch,
+      selectedCategory,
+      stockFilter,
+      selectedWarehouseId,
+      sortBy,
+      sortDir,
+    ]
   );
 
-  // Preserve each item's index so Item No (01, 02, 03...) matches 1-to-1
+  const filteredAuditLogs = useMemo(() => {
+    return auditLogs.filter((entry) => {
+      if (auditTypeFilter !== "ALL" && entry.type !== auditTypeFilter) {
+        return false;
+      }
+      if (auditWhFilter !== "ALL" && entry.warehouseId !== auditWhFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [auditLogs, auditTypeFilter, auditWhFilter]);
+
   const indexedItems = useMemo(
     () =>
-      items.map((item, idx) => ({
-        item,
-        itemNo: item.sku || formatItemNumber(idx + 1),
-      })),
+      items
+        .filter((item) => item && item.isActive !== false)
+        .map((item, idx) => ({
+          item,
+          itemNo: item.sku || formatItemNumber(idx + 1),
+        })),
     [items]
   );
+
+  const transferItemOptions: DropdownOption[] = useMemo(
+    () =>
+      indexedItems.map(({ item, itemNo }) => ({
+        value: item.id,
+        code: itemNo,
+        label: `${item.name} (${formatCleanNumber(getItemTotalStock(item, transferFromWhId))} pcs)`,
+      })),
+    [indexedItems, transferFromWhId]
+  );
+
+  const selectedTransferItem = useMemo(
+    () => items.find((it) => it.id === transferItemId) || null,
+    [items, transferItemId]
+  );
+
+  const transferSourceAvailablePcs = useMemo(() => {
+    if (!selectedTransferItem) return 0;
+    return Math.max(
+      0,
+      getItemTotalStock(selectedTransferItem, transferFromWhId)
+    );
+  }, [selectedTransferItem, transferFromWhId]);
+
+  const transferPackHint = useMemo(() => {
+    if (!selectedTransferItem) return "";
+    const b = getItemUnitBreakdown(selectedTransferItem, 0);
+    if (b.totalPcsPerMaster > 0) {
+      return `1 ${b.masterUnitLabel || "Master"} = ${b.subUnitQtyPerMaster} ${b.subUnitLabel || "Sub"} (${b.totalPcsPerMaster} pcs)`;
+    }
+    if (b.innerPcsPerSubUnit > 0) {
+      return `1 ${b.subUnitLabel || "Sub"} = ${b.innerPcsPerSubUnit} pcs`;
+    }
+    return `Base unit: ${selectedTransferItem.unit || "pcs"}`;
+  }, [selectedTransferItem]);
+
+  const previewTransferPcs = useMemo(() => {
+    if (!selectedTransferItem) return 0;
+    const b = getItemUnitBreakdown(selectedTransferItem, 0);
+    const cartons = Math.max(0, Number(transferCartons || 0) || 0);
+    const subUnits = Math.max(0, Number(transferSubUnits || 0) || 0);
+    const loose = Math.max(0, Number(transferLoosePcs || 0) || 0);
+    return (
+      cartons * b.subUnitQtyPerMaster * b.innerPcsPerSubUnit +
+      subUnits * b.innerPcsPerSubUnit +
+      loose
+    );
+  }, [
+    selectedTransferItem,
+    transferCartons,
+    transferSubUnits,
+    transferLoosePcs,
+  ]);
+
+  const handleFillMaxTransferStock = () => {
+    if (!selectedTransferItem || transferSourceAvailablePcs <= 0) return;
+    const b = getItemUnitBreakdown(selectedTransferItem, 0);
+    let rem = transferSourceAvailablePcs;
+
+    if (b.totalPcsPerMaster > 0) {
+      const ctn = Math.floor(rem / b.totalPcsPerMaster);
+      rem = Math.round((rem - ctn * b.totalPcsPerMaster) * 10000) / 10000;
+      const sub =
+        b.innerPcsPerSubUnit > 0 ? Math.floor(rem / b.innerPcsPerSubUnit) : 0;
+      rem =
+        b.innerPcsPerSubUnit > 0
+          ? Math.round((rem - sub * b.innerPcsPerSubUnit) * 10000) / 10000
+          : rem;
+
+      setTransferCartons(ctn > 0 ? String(ctn) : "");
+      setTransferSubUnits(sub > 0 ? String(sub) : "");
+      setTransferLoosePcs(rem > 0 ? formatCleanNumber(rem) : "");
+      return;
+    }
+
+    if (b.innerPcsPerSubUnit > 0) {
+      const sub = Math.floor(rem / b.innerPcsPerSubUnit);
+      rem = Math.round((rem - sub * b.innerPcsPerSubUnit) * 10000) / 10000;
+      setTransferCartons("");
+      setTransferSubUnits(sub > 0 ? String(sub) : "");
+      setTransferLoosePcs(rem > 0 ? formatCleanNumber(rem) : "");
+      return;
+    }
+
+    setTransferCartons("");
+    setTransferSubUnits("");
+    setTransferLoosePcs(formatCleanNumber(rem));
+  };
 
   const inventoryTableRows: InventoryTableRow[] = useMemo(
     () =>
@@ -433,6 +641,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         item.name.toLowerCase().includes(q) ||
         itemNo.toLowerCase().includes(q) ||
         item.sku.toLowerCase().includes(q) ||
+        (item.barcode || "").toLowerCase().includes(q) ||
         (item.urduName || "").toLowerCase().includes(q)
     );
   }, [indexedItems, adjustSearch]);
@@ -446,25 +655,48 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     const subQty = Number(subUnitQty || 0);
     const innQty = Number(innerQty || 0);
     if (subQty > 0 && innQty > 0) {
-      return subQty * innQty;
+      return Math.round(subQty * innQty);
     }
     return 0;
   }, [subUnitQty, innerQty]);
 
-  const previewIncomingPcs = useMemo(() => {
+  const previewAdjustDeltaPcs = useMemo(() => {
     if (!selectedAdjustItem) return 0;
+    const currentWhQty = getItemTotalStock(selectedAdjustItem, adjustWhId);
+
+    if (adjustMode === "CYCLE_COUNT") {
+      if (adjustExactCountPcs.trim() === "") return 0;
+      const exact = Math.max(0, Number(adjustExactCountPcs) || 0);
+      return exact - currentWhQty;
+    }
+
     const breakdown = getItemUnitBreakdown(selectedAdjustItem, 0);
     const cartons = Math.max(0, Number(adjustCartonDelta || 0) || 0);
     const subUnits = Math.max(0, Number(adjustSubUnitDelta || 0) || 0);
-    return (
+    const loose = Math.max(0, Number(adjustLoosePcsDelta || 0) || 0);
+    const total =
       cartons * breakdown.subUnitQtyPerMaster * breakdown.innerPcsPerSubUnit +
-      subUnits * breakdown.innerPcsPerSubUnit
-    );
-  }, [selectedAdjustItem, adjustCartonDelta, adjustSubUnitDelta]);
+      subUnits * breakdown.innerPcsPerSubUnit +
+      loose;
+
+    return adjustMode === "STOCK_OUT" || adjustMode === "DAMAGE"
+      ? -total
+      : total;
+  }, [
+    selectedAdjustItem,
+    adjustWhId,
+    adjustMode,
+    adjustExactCountPcs,
+    adjustCartonDelta,
+    adjustSubUnitDelta,
+    adjustLoosePcsDelta,
+  ]);
 
   const handleAdjustSearchChange = (val: string) => {
     setAdjustSearch(val);
     setAdjustDropdownOpen(true);
+    setHighlightedAdjustIndex(0);
+
     const trimmed = val.trim().toLowerCase();
     if (!trimmed) {
       setAdjustItemId("");
@@ -475,6 +707,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       ({ item, itemNo }) =>
         itemNo.toLowerCase() === trimmed ||
         item.sku.toLowerCase() === trimmed ||
+        (item.barcode || "").toLowerCase() === trimmed ||
         item.name.toLowerCase() === trimmed ||
         `${itemNo} - ${item.name}`.toLowerCase() === trimmed ||
         `${item.sku} - ${item.name}`.toLowerCase() === trimmed
@@ -495,78 +728,71 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     setAdjustDropdownOpen(false);
   };
 
-  const handleToggleAddItem = () => {
-    if (showItemForm) {
-      setShowItemForm(false);
-      return;
+  const toggleDrawer = (target: ActiveToolDrawer) => {
+    if (target === "ADD_ITEM") {
+      if (activeDrawer === "ADD_ITEM") {
+        setActiveDrawer("NONE");
+        resetFormFields();
+        return;
+      }
+      if (locked) {
+        setFeedback({
+          type: "error",
+          message:
+            settings.paidService?.expiredBlockMessage ||
+            "Paid service is locked. Upgrade subscription to add items.",
+        });
+        return;
+      }
+      resetFormFields();
     }
-    if (locked) {
-      setFeedback({
-        type: "error",
-        message:
-          settings.paidService?.expiredBlockMessage ||
-          "Paid service is locked. Upgrade subscription to add items.",
-      });
-      return;
-    }
-    resetFormFields();
-    setShowItemForm(true);
+    setActiveTab("CATALOG");
+    setActiveDrawer((prev) => (prev === target ? "NONE" : target));
     setFeedback(null);
   };
 
-  const validateAddItemForm = (): string | null => {
-    if (!name.trim()) return "Please enter Item Name.";
-    if (!urduName.trim()) return "Please enter Urdu Name.";
-    if (!category.trim()) return "Please enter Category.";
-    if (!masterUnit.trim()) return "Please select Master Unit.";
-    if (!subUnit.trim()) return "Please select Sub Unit.";
-
-    const parsedSubQty = Number(subUnitQty);
-    if (
-      !subUnitQty.trim() ||
-      !Number.isFinite(parsedSubQty) ||
-      parsedSubQty <= 0
-    ) {
-      return "Please enter Sub Unit Qty greater than 0.";
-    }
-
-    const parsedInnerQty = Number(innerQty);
-    if (
-      !innerQty.trim() ||
-      !Number.isFinite(parsedInnerQty) ||
-      parsedInnerQty <= 0
-    ) {
-      return "Please enter Inner Qty greater than 0.";
-    }
-
-    const parsedCost = Number(costPrice);
-    if (
-      !costPrice.trim() ||
-      !Number.isFinite(parsedCost) ||
-      parsedCost <= 0
-    ) {
-      return "Please enter Cost / Purchase greater than 0.";
-    }
-
-    return null;
-  };
+  const handleBeginEditItem = useCallback(
+    (item: InventoryItemRecord) => {
+      if (locked) {
+        setFeedback({
+          type: "error",
+          message:
+            settings.paidService?.expiredBlockMessage ||
+            "Paid service is locked. Upgrade subscription to edit items.",
+        });
+        return;
+      }
+      setEditingItemId(item.id);
+      setName(item.name || "");
+      setUrduName(item.urduName || "");
+      setCategory(item.category || "");
+      setBarcode(item.barcode || "");
+      setMasterUnit(item.masterUnit || "");
+      setSubUnit(item.subUnit || item.packType || "");
+      setSubUnitQty(item.subUnitQty ? String(item.subUnitQty) : "");
+      setInnerQty(item.innerQty ? String(item.innerQty) : "");
+      setCostPrice(item.costPrice ? String(item.costPrice) : "");
+      setReorderLevel(
+        item.reorderLevel !== undefined ? String(item.reorderLevel) : "10"
+      );
+      setOpeningCartons("");
+      setActiveTab("CATALOG");
+      setActiveDrawer("ADD_ITEM");
+      setFeedback(null);
+    },
+    [locked, settings.paidService?.expiredBlockMessage]
+  );
 
   const handleSaveItem = () => {
-    const validationError = validateAddItemForm();
-    if (validationError) {
-      setFeedback({
-        type: "error",
-        message: validationError,
-      });
-      return;
-    }
-
     const existingItem = items.find((i) => i.id === editingItemId);
-    const sku = existingItem?.sku || formatItemNumber(items.length + 1);
+    const sku = existingItem?.sku || getNextAvailableItemNumber(items);
+    const wasEditing = Boolean(editingItemId);
+    const parsedOpeningCartons = Math.max(0, Number(openingCartons || 0) || 0);
 
     const res = upsertInventoryItem(settings, items, {
       id: editingItemId,
       sku,
+      barcode: barcode.trim(),
       name: name.trim(),
       urduName: urduName.trim(),
       category: category.trim(),
@@ -578,9 +804,10 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       innerQty: Number(innerQty),
       costPrice: Number(costPrice),
       salePrice: existingItem?.salePrice ?? 0,
-      reorderLevel: existingItem?.reorderLevel ?? 5,
+      reorderLevel: Math.max(0, Number(reorderLevel || 0) || 0),
       warehouseId: adjustWhId || defaultWhId,
-      initialQty: 0,
+      initialQty: wasEditing ? 0 : parsedOpeningCartons,
+      initialQtyUnitMode: "pack",
     });
 
     if (!res.ok || !res.nextItems) {
@@ -593,16 +820,23 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
 
     resetAllFilters();
     commitItems(res.nextItems);
+    appendAuditLogs(res.auditEntries);
     resetFormFields();
+    setActiveDrawer("NONE");
     setFeedback({
       type: "success",
-      message: editingItemId ? "Item updated." : "New item added.",
+      message: wasEditing
+        ? "Item updated successfully."
+        : "New item added to catalog.",
     });
   };
 
   const handleApplyAdjust = () => {
     const resolvedItem =
       items.find((it) => it.id === adjustItemId) ||
+      (adjustDropdownOpen && highlightedAdjustIndex >= 0
+        ? matchingAdjustItems[highlightedAdjustIndex]?.item
+        : undefined) ||
       matchingAdjustItems[0]?.item;
 
     if (!resolvedItem) {
@@ -616,8 +850,15 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     const res = adjustItemStockWithUnits(settings, items, {
       itemId: resolvedItem.id,
       warehouseId: adjustWhId || defaultWhId,
+      adjustmentType: adjustMode,
       cartonQty: Number(adjustCartonDelta || 0),
       subUnitQty: Number(adjustSubUnitDelta || 0),
+      loosePcsQty: Number(adjustLoosePcsDelta || 0),
+      exactCountPcs:
+        adjustExactCountPcs.trim() === ""
+          ? undefined
+          : Number(adjustExactCountPcs),
+      reason: adjustReason.trim(),
     });
 
     if (!res.ok || !res.nextItems) {
@@ -629,38 +870,183 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     }
 
     commitItems(res.nextItems);
+    appendAuditLogs(res.auditEntries);
     setAdjustCartonDelta("");
     setAdjustSubUnitDelta("");
+    setAdjustLoosePcsDelta("");
+    setAdjustExactCountPcs("");
+    setAdjustReason("");
     setAdjustDropdownOpen(false);
+
+    const delta = res.addedPieces ?? 0;
     setFeedback({
       type: "success",
-      message: `Added ${res.addedPieces ?? 0} pcs to stock.`,
+      message:
+        delta >= 0
+          ? `Stock updated: +${formatCleanNumber(delta)} pcs.`
+          : `Stock updated: ${formatCleanNumber(delta)} pcs.`,
     });
   };
 
-  const requestDeleteItem = (item: InventoryItemRecord) => {
-    if (locked) {
+  const handleApplyTransfer = () => {
+    const trimmed = transferSearch.trim().toLowerCase();
+    const matchedFromSearch =
+      !transferItemId && trimmed
+        ? indexedItems.find(
+            ({ item, itemNo }) =>
+              itemNo.toLowerCase() === trimmed ||
+              item.sku.toLowerCase() === trimmed ||
+              (item.barcode || "").toLowerCase() === trimmed ||
+              item.name.toLowerCase().includes(trimmed)
+          )?.item
+        : undefined;
+
+    const resolvedTransferId = transferItemId || matchedFromSearch?.id || "";
+
+    if (!resolvedTransferId) {
       setFeedback({
         type: "error",
-        message:
-          settings.paidService?.expiredBlockMessage ||
-          "Paid service is locked. Upgrade subscription to delete items.",
+        message: "Select an item to transfer.",
       });
       return;
     }
-    setPendingDeleteItem(item);
+
+    const res = transferItemStockBetweenWarehouses(settings, items, {
+      itemId: resolvedTransferId,
+      fromWarehouseId: transferFromWhId,
+      toWarehouseId: transferToWhId,
+      cartonQty: Number(transferCartons || 0),
+      subUnitQty: Number(transferSubUnits || 0),
+      loosePcsQty: Number(transferLoosePcs || 0),
+      reason: transferReason.trim(),
+    });
+
+    if (!res.ok || !res.nextItems) {
+      setFeedback({
+        type: "error",
+        message: res.error || "Warehouse transfer failed.",
+      });
+      return;
+    }
+
+    commitItems(res.nextItems);
+    appendAuditLogs(res.auditEntries);
+    setTransferCartons("");
+    setTransferSubUnits("");
+    setTransferLoosePcs("");
+    setTransferReason("");
+    setFeedback({
+      type: "success",
+      message: `Transferred ${formatCleanNumber(res.addedPieces ?? 0)} pcs successfully.`,
+    });
   };
+
+  const handleClearAuditLog = () => {
+    persistAuditLogs([]);
+    setConfirmClearAuditOpen(false);
+    setFeedback({
+      type: "success",
+      message: "Stock ledger history cleared.",
+    });
+  };
+
+  const handleExportCsv = () => {
+    if (typeof window === "undefined") return;
+
+    if (activeTab === "AUDIT_LOG") {
+      if (filteredAuditLogs.length === 0) {
+        setFeedback({
+          type: "error",
+          message: "No audit movements available to export.",
+        });
+        return;
+      }
+      const csv = buildAuditLedgerCsv(filteredAuditLogs);
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `inventory-ledger-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      setFeedback({
+        type: "success",
+        message: `Exported ${filteredAuditLogs.length} ledger movements to CSV.`,
+      });
+      return;
+    }
+
+    if (filteredItems.length === 0) {
+      setFeedback({
+        type: "error",
+        message: "No inventory records available to export.",
+      });
+      return;
+    }
+    const csv = buildInventoryCsv(filteredItems, settings, selectedWarehouseId);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `inventory-report-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+
+    setFeedback({
+      type: "success",
+      message: `Exported ${filteredItems.length} items to CSV.`,
+    });
+  };
+
+  const requestDeleteItem = useCallback(
+    (item: InventoryItemRecord) => {
+      if (locked) {
+        setFeedback({
+          type: "error",
+          message:
+            settings.paidService?.expiredBlockMessage ||
+            "Paid service is locked. Upgrade subscription to delete items.",
+        });
+        return;
+      }
+      setPendingDeleteItem(item);
+    },
+    [locked, settings.paidService?.expiredBlockMessage]
+  );
 
   const confirmDeleteItem = () => {
     if (!pendingDeleteItem) return;
     const target = pendingDeleteItem;
-    commitItems(items.filter((it) => it.id !== target.id));
+    const res = deleteInventoryItem(settings, items, target.id);
+
+    if (!res.ok || !res.nextItems) {
+      setFeedback({
+        type: "error",
+        message: res.error || "Could not delete item.",
+      });
+      return;
+    }
+
+    commitItems(res.nextItems);
+    appendAuditLogs(res.auditEntries);
 
     if (activeRowId === target.id) setActiveRowId(null);
-    if (editingItemId === target.id) resetFormFields();
+    if (inspectedItemId === target.id) setInspectedItemId(null);
+    if (editingItemId === target.id) {
+      resetFormFields();
+      setActiveDrawer("NONE");
+    }
     if (adjustItemId === target.id) {
       setAdjustItemId("");
       setAdjustSearch("");
+    }
+    if (transferItemId === target.id) {
+      setTransferItemId("");
+      setTransferSearch("");
     }
 
     setPendingDeleteItem(null);
@@ -676,20 +1062,46 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         key: "itemNo",
         header: "Item No",
         align: "center",
-        render: ({ itemNo }) => (
-          <span
-            style={{ color: "var(--sbt-text-muted)" }}
-            className="font-mono font-semibold"
-          >
-            {itemNo}
-          </span>
+        render: ({ itemNo, item }) => (
+          <div>
+            <div
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="font-mono font-semibold"
+            >
+              {itemNo}
+            </div>
+            {item.barcode && (
+              <div
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[10px] font-mono opacity-80"
+              >
+                {item.barcode}
+              </div>
+            )}
+          </div>
         ),
       },
       {
         key: "name",
-        header: "Item Name",
+        header: "Item & Pack Specs",
         align: "center",
-        render: ({ item }) => <span className="font-semibold">{item.name}</span>,
+        render: ({ item }) => {
+          const b = getItemUnitBreakdown(item, 0);
+          return (
+            <div>
+              <div className="font-semibold">{item.name}</div>
+              {b.totalPcsPerMaster > 0 && (
+                <div
+                  style={{ color: "var(--sbt-text-muted)" }}
+                  className="text-[10px]"
+                >
+                  1 {b.masterUnitLabel || "Master"} = {b.subUnitQtyPerMaster}{" "}
+                  {b.subUnitLabel || "Sub"} ({b.totalPcsPerMaster} pcs)
+                </div>
+              )}
+            </div>
+          );
+        },
       },
       {
         key: "urduName",
@@ -764,70 +1176,220 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       },
       {
         key: "cost",
-        header: "Cost",
+        header: "Cost / Value",
         align: "center",
-        render: ({ item }) => (
-          <div>
-            <div>{(item.costPrice || 0).toLocaleString()}</div>
-            <div
-              style={{ color: "var(--sbt-text-muted)" }}
-              className="text-[10px]"
-            >
-              PKR / pc
+        render: ({ item }) => {
+          const totalPcs = getItemTotalStock(item, selectedWarehouseId);
+          const valuation = Math.round(totalPcs * (item.costPrice || 0));
+          return (
+            <div>
+              <div>{(item.costPrice || 0).toLocaleString()} PKR</div>
+              <div
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[10px]"
+              >
+                Val: {valuation.toLocaleString()}
+              </div>
             </div>
-          </div>
-        ),
+          );
+        },
       },
       {
         key: "totalPcs",
-        header: "Total Pcs",
+        header: "Total Pcs & Status",
         align: "center",
         render: ({ item }) => {
           const totalPcs = getItemTotalStock(item, selectedWarehouseId);
           const isLow = totalPcs > 0 && totalPcs <= (item.reorderLevel || 0);
           const isOut = totalPcs <= 0;
-          const isSelectedForDelete = activeRowId === item.id;
+          const isSelectedRow = activeRowId === item.id;
 
           return (
-            <div className="inline-flex items-center justify-center gap-2 font-bold">
-              {isSelectedForDelete && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    requestDeleteItem(item);
+            <div className="flex flex-col items-center gap-1">
+              <div className="inline-flex items-center justify-center gap-1.5 font-bold">
+                <span
+                  style={{
+                    color: isOut
+                      ? "var(--sbt-danger)"
+                      : isLow
+                        ? "var(--sbt-warning, var(--sbt-text-main))"
+                        : "var(--sbt-primary)",
                   }}
-                  disabled={locked}
-                  style={{ color: "var(--sbt-danger)" }}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
                 >
-                  <Trash2 className="h-3 w-3" />
-                  <span>Delete</span>
-                </button>
+                  {formatCleanNumber(totalPcs)}
+                </span>
+                <span
+                  style={{
+                    backgroundColor: "var(--sbt-subtle-bg)",
+                    color: isOut
+                      ? "var(--sbt-danger)"
+                      : isLow
+                        ? "var(--sbt-warning, var(--sbt-text-main))"
+                        : "var(--sbt-primary)",
+                    border: "1px solid var(--sbt-border)",
+                  }}
+                  className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase"
+                >
+                  {isOut ? "Out" : isLow ? "Low" : "In Stock"}
+                </span>
+              </div>
+
+              {isSelectedRow && (
+                <div className="inline-flex items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setInspectedItemId(item.id);
+                    }}
+                    style={{ color: "var(--sbt-text-main)" }}
+                    className="inline-flex items-center gap-0.5 text-[10px] font-semibold hover:underline cursor-pointer"
+                  >
+                    <Eye className="h-3 w-3" />
+                    <span>Stock</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleBeginEditItem(item);
+                    }}
+                    disabled={locked}
+                    style={{ color: "var(--sbt-primary)" }}
+                    className="inline-flex items-center gap-0.5 text-[10px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    <span>Edit</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      requestDeleteItem(item);
+                    }}
+                    disabled={locked}
+                    style={{ color: "var(--sbt-danger)" }}
+                    className="inline-flex items-center gap-0.5 text-[10px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>Delete</span>
+                  </button>
+                </div>
               )}
-              <span
-                style={{
-                  color: isOut
-                    ? "var(--sbt-danger)"
-                    : isLow
-                      ? "var(--sbt-text-main)"
-                      : "var(--sbt-primary)",
-                }}
-              >
-                {totalPcs.toLocaleString()}
-              </span>
             </div>
           );
         },
       },
     ],
-    [selectedWarehouseId, activeRowId, locked]
+    [
+      selectedWarehouseId,
+      activeRowId,
+      locked,
+      handleBeginEditItem,
+      requestDeleteItem,
+    ]
   );
 
-  const activeFilterCount =
-    (filterSearch.trim() ? 1 : 0) +
-    (selectedCategory !== "ALL" ? 1 : 0) +
-    (stockFilter !== "ALL" ? 1 : 0);
+  const auditColumns: DataTableColumn<InventoryAuditEntry>[] = useMemo(
+    () => [
+      {
+        key: "timestamp",
+        header: "Date & Time",
+        align: "center",
+        render: (entry) => (
+          <span
+            style={{ color: "var(--sbt-text-muted)" }}
+            className="font-mono text-[11px]"
+          >
+            {new Date(entry.timestamp).toLocaleString()}
+          </span>
+        ),
+      },
+      {
+        key: "item",
+        header: "Item",
+        align: "center",
+        render: (entry) => (
+          <span className="font-semibold">
+            <span
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="font-mono mr-1.5"
+            >
+              {entry.sku}
+            </span>
+            {entry.itemName}
+          </span>
+        ),
+      },
+      {
+        key: "warehouse",
+        header: "Warehouse",
+        align: "center",
+        render: (entry) => entry.warehouseName,
+      },
+      {
+        key: "type",
+        header: "Movement Type",
+        align: "center",
+        render: (entry) => (
+          <span
+            style={{
+              backgroundColor: "var(--sbt-subtle-bg)",
+              border: "1px solid var(--sbt-border)",
+              color:
+                entry.type === "ITEM_DELETED" || entry.deltaPcs < 0
+                  ? "var(--sbt-danger)"
+                  : "var(--sbt-primary)",
+            }}
+            className="px-2 py-0.5 rounded text-[10px] font-bold uppercase"
+          >
+            {entry.type.replace("_", " ")}
+          </span>
+        ),
+      },
+      {
+        key: "delta",
+        header: "Qty Change (Pcs)",
+        align: "center",
+        render: (entry) => (
+          <span
+            style={{
+              color:
+                entry.deltaPcs < 0
+                  ? "var(--sbt-danger)"
+                  : entry.deltaPcs > 0
+                    ? "var(--sbt-primary)"
+                    : "var(--sbt-text-muted)",
+            }}
+            className="font-bold"
+          >
+            {entry.deltaPcs > 0
+              ? `+${formatCleanNumber(entry.deltaPcs)}`
+              : formatCleanNumber(entry.deltaPcs)}
+          </span>
+        ),
+      },
+      {
+        key: "balance",
+        header: "Balance After",
+        align: "center",
+        render: (entry) => (
+          <span className="font-semibold">
+            {formatCleanNumber(entry.balanceAfterPcs)} pcs
+          </span>
+        ),
+      },
+      {
+        key: "reason",
+        header: "Reference / Note",
+        align: "center",
+        render: (entry) => (
+          <span style={{ color: "var(--sbt-text-muted)" }}>{entry.reason}</span>
+        ),
+      },
+    ],
+    []
+  );
 
   return (
     <div
@@ -837,6 +1399,174 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
       }}
       className="h-full w-full flex flex-col gap-3 overflow-hidden relative"
     >
+      {/* Clear Stock Ledger Confirmation Modal */}
+      {confirmClearAuditOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div
+            style={PANEL_STYLE}
+            className="w-full max-w-sm p-4 space-y-3 shadow-xl"
+          >
+            <div className="flex items-center gap-2 text-sm font-bold">
+              <Trash2
+                style={{ color: "var(--sbt-danger)" }}
+                className="h-4 w-4 shrink-0"
+              />
+              <span>Clear Stock Ledger</span>
+            </div>
+            <p
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="text-xs leading-relaxed"
+            >
+              This will permanently remove all{" "}
+              <span
+                style={{ color: "var(--sbt-text-main)" }}
+                className="font-semibold"
+              >
+                {auditLogs.length}
+              </span>{" "}
+              recorded stock movement entries from this browser.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <ActionButton
+                variant="secondary"
+                onClick={() => setConfirmClearAuditOpen(false)}
+              >
+                Cancel
+              </ActionButton>
+              <ActionButton
+                variant="danger"
+                onClick={handleClearAuditLog}
+                style={{
+                  backgroundColor: "var(--sbt-danger)",
+                  color: "#ffffff",
+                }}
+              >
+                Clear All
+              </ActionButton>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Multi-Warehouse Stock Breakdown Inspector Modal */}
+      {inspectedItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div
+            style={PANEL_STYLE}
+            className="w-full max-w-lg p-4 space-y-3.5 shadow-xl"
+          >
+            <div
+              style={{ borderBottom: "1px solid var(--sbt-border)" }}
+              className="flex items-center justify-between pb-2.5"
+            >
+              <div>
+                <div className="text-sm font-bold flex items-center gap-2">
+                  <span
+                    style={{ color: "var(--sbt-primary)" }}
+                    className="font-mono"
+                  >
+                    {inspectedItem.sku}
+                  </span>
+                  <span>{inspectedItem.name}</span>
+                </div>
+                <div
+                  style={{ color: "var(--sbt-text-muted)" }}
+                  className="text-[11px] mt-0.5"
+                >
+                  {inspectedItem.category} · Reorder Alert at{" "}
+                  {inspectedItem.reorderLevel} pcs · Cost{" "}
+                  {(inspectedItem.costPrice || 0).toLocaleString()} PKR/pc
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectedItemId(null)}
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="p-1 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <div
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-[11px] font-bold uppercase tracking-wider"
+              >
+                Warehouse-Wise Stock Distribution
+              </div>
+              <div className="space-y-1.5 max-h-60 overflow-y-auto">
+                {warehouseOptions.map((wh) => {
+                  const whPcs = getItemTotalStock(inspectedItem, wh.value);
+                  const hierarchical = formatHierarchicalStockLabel(
+                    inspectedItem,
+                    whPcs
+                  );
+                  const whVal = Math.round(
+                    whPcs * (inspectedItem.costPrice || 0)
+                  );
+                  return (
+                    <div
+                      key={wh.value}
+                      style={{
+                        backgroundColor: "var(--sbt-subtle-bg)",
+                        border: "1px solid var(--sbt-border)",
+                        borderRadius: "var(--sbt-input-radius)",
+                      }}
+                      className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div>
+                        <div className="font-semibold">{wh.label}</div>
+                        <div
+                          style={{ color: "var(--sbt-text-muted)" }}
+                          className="text-[11px]"
+                        >
+                          {hierarchical}
+                        </div>
+                      </div>
+                      <div className="text-right tabular-nums">
+                        <div
+                          style={{ color: "var(--sbt-primary)" }}
+                          className="font-bold"
+                        >
+                          {formatCleanNumber(whPcs)} pcs
+                        </div>
+                        <div
+                          style={{ color: "var(--sbt-text-muted)" }}
+                          className="text-[10px]"
+                        >
+                          {whVal.toLocaleString()} PKR
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
+              <ActionButton
+                variant="secondary"
+                icon={<Pencil className="h-3.5 w-3.5" />}
+                onClick={() => {
+                  const target = inspectedItem;
+                  setInspectedItemId(null);
+                  handleBeginEditItem(target);
+                }}
+              >
+                Edit Item
+              </ActionButton>
+              <ActionButton
+                variant="primary"
+                onClick={() => setInspectedItemId(null)}
+              >
+                Done
+              </ActionButton>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Delete Confirmation Pop-up */}
       {pendingDeleteItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
@@ -875,26 +1605,22 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             </p>
 
             <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
+              <ActionButton
+                variant="secondary"
                 onClick={() => setPendingDeleteItem(null)}
-                style={BOX_STYLE}
-                className="px-3 text-xs font-medium cursor-pointer w-auto"
               >
                 Cancel
-              </button>
-              <button
-                type="button"
+              </ActionButton>
+              <ActionButton
+                variant="danger"
                 onClick={confirmDeleteItem}
                 style={{
                   backgroundColor: "var(--sbt-danger)",
                   color: "#ffffff",
-                  borderRadius: "var(--sbt-input-radius)",
                 }}
-                className="h-9 px-3.5 text-xs font-semibold cursor-pointer"
               >
                 Confirm Delete
-              </button>
+              </ActionButton>
             </div>
           </div>
         </div>
@@ -940,7 +1666,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
           {feedback.type === "error" ? (
             <AlertCircle className="h-4 w-4 shrink-0" />
           ) : (
-            <CheckCircle2
+            <Check
               style={{ color: "var(--sbt-primary)" }}
               className="h-4 w-4 shrink-0"
             />
@@ -956,14 +1682,20 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             style={{ color: "var(--sbt-text-muted)" }}
             className="text-[11px] font-medium flex items-center justify-between"
           >
-            <span>Active Items</span>
+            <span>Active SKUs / Healthy</span>
             <Layers
               style={{ color: "var(--sbt-primary)" }}
               className="h-3.5 w-3.5"
             />
           </div>
-          <div className="text-base font-bold tabular-nums mt-1">
-            {summary.totalSkus.toLocaleString()}
+          <div className="text-base font-bold tabular-nums mt-1 flex items-baseline gap-2">
+            <span>{summary.totalSkus.toLocaleString()}</span>
+            <span
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="text-[11px] font-normal"
+            >
+              ({summary.healthyStockCount} healthy)
+            </span>
           </div>
         </div>
 
@@ -972,14 +1704,20 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             style={{ color: "var(--sbt-text-muted)" }}
             className="text-[11px] font-medium flex items-center justify-between"
           >
-            <span>Total Units</span>
+            <span>Total Units / Cartons</span>
             <Boxes
               style={{ color: "var(--sbt-text-muted)" }}
               className="h-3.5 w-3.5"
             />
           </div>
-          <div className="text-base font-bold tabular-nums mt-1">
-            {summary.totalUnits.toLocaleString()}
+          <div className="text-base font-bold tabular-nums mt-1 flex items-baseline gap-2">
+            <span>{formatCleanNumber(summary.totalUnits)} pcs</span>
+            <span
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="text-[11px] font-normal"
+            >
+              ({formatCleanNumber(summary.totalMasterCartons)} ctn)
+            </span>
           </div>
         </div>
 
@@ -995,7 +1733,13 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             />
           </div>
           <div className="text-base font-bold tabular-nums mt-1">
-            {summary.totalStockValue.toLocaleString()}
+            {summary.totalStockValue.toLocaleString()}{" "}
+            <span
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="text-[11px] font-normal"
+            >
+              PKR
+            </span>
           </div>
         </div>
 
@@ -1005,89 +1749,172 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             className="text-[11px] font-medium flex items-center justify-between"
           >
             <span>Low / Out of Stock</span>
-            <Warehouse
-              style={{ color: "var(--sbt-text-muted)" }}
+            <AlertTriangle
+              style={{ color: "var(--sbt-danger)" }}
               className="h-3.5 w-3.5"
             />
           </div>
-          <div className="text-base font-bold tabular-nums mt-1">
-            <span>{summary.lowStockCount}</span>
-            <span style={{ color: "var(--sbt-text-muted)" }}> / </span>
-            <span style={{ color: "var(--sbt-danger)" }}>
-              {summary.outOfStockCount}
-            </span>
+          <div className="text-base font-bold tabular-nums mt-1 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab("CATALOG");
+                setStockFilter((prev) => (prev === "LOW" ? "ALL" : "LOW"));
+              }}
+              style={{
+                textDecoration: stockFilter === "LOW" ? "underline" : "none",
+              }}
+              className="cursor-pointer hover:underline"
+            >
+              {summary.lowStockCount} Low
+            </button>
+            <span style={{ color: "var(--sbt-text-muted)" }}>/</span>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab("CATALOG");
+                setStockFilter((prev) => (prev === "OUT" ? "ALL" : "OUT"));
+              }}
+              style={{
+                color: "var(--sbt-danger)",
+                textDecoration: stockFilter === "OUT" ? "underline" : "none",
+              }}
+              className="cursor-pointer hover:underline"
+            >
+              {summary.outOfStockCount} Out
+            </button>
           </div>
         </div>
       </div>
 
       {/* Action Bar */}
-      <div className="flex items-center justify-between gap-2 shrink-0">
-        <div
-          style={{ color: "var(--sbt-text-muted)" }}
-          className="text-xs font-medium tabular-nums flex items-center gap-2"
-        >
-          <span>
-            Showing{" "}
-            <strong style={{ color: "var(--sbt-text-main)" }}>
-              {filteredItems.length}
-            </strong>{" "}
-            {filteredItems.length === 1 ? "item" : "items"}
-          </span>
-          {activeRowId && (
-            <span
-              style={{
-                backgroundColor: "var(--sbt-subtle-bg)",
-                color: "var(--sbt-danger)",
-                border: "1px solid var(--sbt-border)",
-              }}
-              className="px-2 py-0.5 rounded text-[11px] font-medium"
-            >
-              Row selected — click Delete
-            </span>
-          )}
+      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2">
+          <ActionButton
+            variant={activeTab === "CATALOG" ? "primary" : "secondary"}
+            icon={<ClipboardList className="h-3.5 w-3.5" />}
+            onClick={() => setActiveTab("CATALOG")}
+          >
+            Stock Catalog ({filteredItems.length})
+          </ActionButton>
+
+          <ActionButton
+            variant={activeTab === "AUDIT_LOG" ? "primary" : "secondary"}
+            icon={<History className="h-3.5 w-3.5" />}
+            onClick={() => {
+              setActiveDrawer("NONE");
+              setActiveTab("AUDIT_LOG");
+            }}
+          >
+            Stock Ledger ({filteredAuditLogs.length})
+          </ActionButton>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowUpdateStock((prev) => !prev)}
-            style={getToggleButtonStyle(showUpdateStock)}
-            className="h-9 px-3.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <ActionButton
+            variant={activeDrawer === "ADJUST" ? "primary" : "secondary"}
+            icon={<RefreshCw className="h-3.5 w-3.5" />}
+            onClick={() => toggleDrawer("ADJUST")}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>Update Stock</span>
-          </button>
+            Stock In / Out
+          </ActionButton>
 
-          <button
-            type="button"
-            onClick={() => setShowFilters((prev) => !prev)}
-            style={getToggleButtonStyle(showFilters || activeFilterCount > 0)}
-            className="h-9 px-3.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+          <ActionButton
+            variant={activeDrawer === "TRANSFER" ? "primary" : "secondary"}
+            icon={<ArrowLeftRight className="h-3.5 w-3.5" />}
+            onClick={() => toggleDrawer("TRANSFER")}
           >
-            <Filter className="h-3.5 w-3.5" />
-            <span>Filter</span>
+            Transfer
+          </ActionButton>
+
+          <ActionButton
+            variant={
+              activeDrawer === "FILTER" || activeFilterCount > 0
+                ? "primary"
+                : "secondary"
+            }
+            icon={<Filter className="h-3.5 w-3.5" />}
+            onClick={() => toggleDrawer("FILTER")}
+          >
+            Filter & Sort
             {activeFilterCount > 0 && (
               <span className="ml-0.5 px-1.5 rounded text-[10px] font-bold bg-black/20">
                 {activeFilterCount}
               </span>
             )}
-          </button>
+          </ActionButton>
 
-          <button
-            type="button"
-            onClick={handleToggleAddItem}
-            disabled={locked}
-            style={getToggleButtonStyle(showItemForm)}
-            className="h-9 px-3.5 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors shrink-0"
+          <ActionButton
+            variant="secondary"
+            icon={<Download className="h-3.5 w-3.5" />}
+            onClick={handleExportCsv}
           >
-            <Plus className="h-3.5 w-3.5" />
-            <span>Add Item</span>
-          </button>
+            CSV
+          </ActionButton>
+
+          <ActionButton
+            variant={activeDrawer === "ADD_ITEM" ? "primary" : "secondary"}
+            icon={<Plus className="h-3.5 w-3.5" />}
+            disabled={locked}
+            onClick={() => toggleDrawer("ADD_ITEM")}
+          >
+            Add Item
+          </ActionButton>
         </div>
       </div>
 
-      {/* Add Item Panel */}
-      {showItemForm && (
+      {/* Active Filter Chips Strip */}
+      {activeTab === "CATALOG" && activeFilterChips.length > 0 && (
+        <div
+          style={PANEL_STYLE}
+          className="px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="text-[11px] font-medium mr-0.5"
+            >
+              Active filters:
+            </span>
+            {activeFilterChips.map((chip) => (
+              <span
+                key={chip.key}
+                style={{
+                  backgroundColor: "var(--sbt-subtle-bg)",
+                  border: "1px solid var(--sbt-border)",
+                  color: "var(--sbt-text-main)",
+                  borderRadius: "var(--sbt-input-radius)",
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium"
+              >
+                <span>{chip.label}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${chip.label}`}
+                  onClick={chip.onClear}
+                  style={{ color: "var(--sbt-text-muted)" }}
+                  className="hover:opacity-100 cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={resetAllFilters}
+            style={{ color: "var(--sbt-primary)" }}
+            className="text-[11px] font-semibold inline-flex items-center gap-1 hover:underline cursor-pointer"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Clear all</span>
+          </button>
+        </div>
+      )}
+
+      {/* Add / Edit Item Panel */}
+      {activeDrawer === "ADD_ITEM" && (
         <div style={PANEL_STYLE} className="p-3.5 space-y-3 shrink-0">
           <div
             style={{ borderBottom: "1px solid var(--sbt-border)" }}
@@ -1095,7 +1922,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
           >
             <div className="flex items-center gap-2.5 flex-wrap">
               <span className="text-xs font-bold tracking-wide uppercase">
-                {editingItemId ? "Edit Item" : "Add Item"}
+                {editingItemId ? "Edit Item Master" : "New Item Master"}
               </span>
               {previewPackPcs > 0 && (
                 <span
@@ -1113,7 +1940,10 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => setShowItemForm(false)}
+              onClick={() => {
+                setActiveDrawer("NONE");
+                resetFormFields();
+              }}
               style={{ color: "var(--sbt-text-muted)" }}
               className="text-xs hover:underline cursor-pointer"
             >
@@ -1121,183 +1951,178 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Item Name
-              </label>
-              <input
-                type="text"
-                required
-                placeholder="Item Name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              />
-            </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+            <TextInput
+              compactLabel
+              label="Item Name *"
+              type="text"
+              required
+              placeholder="Item Name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
 
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Urdu Name
-              </label>
-              <input
-                type="text"
-                dir="rtl"
-                required
-                placeholder="اردو نام"
-                value={urduName}
-                onChange={(e) => setUrduName(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              />
-            </div>
+            <TextInput
+              compactLabel
+              label="Urdu Name *"
+              type="text"
+              dir="rtl"
+              required
+              placeholder="اردو نام"
+              value={urduName}
+              onChange={(e) => setUrduName(e.target.value)}
+            />
 
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Category
-              </label>
-              <input
-                type="text"
-                required
-                placeholder="Category"
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              />
-            </div>
+            <TextInput
+              compactLabel
+              label="Category *"
+              type="text"
+              required
+              placeholder="Category"
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+            />
 
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Master Unit
-              </label>
-              <ErpSelect
-                ariaLabel="Master Unit"
-                placeholder="Master Unit"
-                value={masterUnit}
-                options={MASTER_UNIT_OPTIONS}
-                onChange={setMasterUnit}
-              />
-            </div>
+            <TextInput
+              compactLabel
+              label="Barcode / Code (Optional)"
+              type="text"
+              placeholder="Scan or type barcode"
+              value={barcode}
+              onChange={(e) => setBarcode(e.target.value)}
+            />
 
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Sub Unit
-              </label>
-              <ErpSelect
-                ariaLabel="Sub Unit"
-                placeholder="Sub Unit"
-                value={subUnit}
-                options={SUB_UNIT_OPTIONS}
-                onChange={setSubUnit}
-              />
-            </div>
+            <TextInput
+              compactLabel
+              label="Reorder Alert (Pcs)"
+              type="number"
+              inputMode="numeric"
+              min={0}
+              placeholder="10"
+              value={reorderLevel}
+              onKeyDown={(e) => blockNonPositiveNumericKeys(e, false)}
+              onChange={(e) =>
+                setReorderLevel(sanitizeNonNegativeInput(e.target.value, false))
+              }
+              className={INPUT_CLASS}
+            />
 
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Sub Unit Qty
-              </label>
-              <input
-                type="number"
-                inputMode="numeric"
-                min={1}
-                required
-                placeholder="Sub Unit Qty"
-                value={subUnitQty}
-                onChange={(e) => setSubUnitQty(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              />
-            </div>
+            <SelectInput
+              compactLabel
+              label="Master Unit *"
+              aria-label="Master Unit"
+              placeholder="Master Unit"
+              value={masterUnit}
+              options={MASTER_UNIT_OPTIONS}
+              onChange={(e) => setMasterUnit(e.target.value)}
+            />
 
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Inner Qty
-              </label>
-              <input
-                type="number"
-                inputMode="numeric"
-                min={1}
-                required
-                placeholder="Inner Qty"
-                value={innerQty}
-                onChange={(e) => setInnerQty(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              />
-            </div>
+            <SelectInput
+              compactLabel
+              label="Sub Unit *"
+              aria-label="Sub Unit"
+              placeholder="Sub Unit"
+              value={subUnit}
+              options={SUB_UNIT_OPTIONS}
+              onChange={(e) => setSubUnit(e.target.value)}
+            />
 
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Cost / Purchase
-              </label>
-              <input
-                type="number"
-                inputMode="numeric"
-                min={1}
-                required
-                placeholder="Cost / Purchase"
-                value={costPrice}
-                onChange={(e) => setCostPrice(e.target.value)}
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              />
-            </div>
+            <TextInput
+              compactLabel
+              label="Sub Unit Qty *"
+              type="number"
+              inputMode="numeric"
+              min={1}
+              required
+              placeholder="Sub Unit Qty"
+              value={subUnitQty}
+              onKeyDown={(e) => blockNonPositiveNumericKeys(e, false)}
+              onChange={(e) =>
+                setSubUnitQty(sanitizeNonNegativeInput(e.target.value, false))
+              }
+              className={INPUT_CLASS}
+            />
+
+            <TextInput
+              compactLabel
+              label="Inner Qty (Pcs) *"
+              type="number"
+              inputMode="numeric"
+              min={1}
+              required
+              placeholder="Inner Qty"
+              value={innerQty}
+              onKeyDown={(e) => blockNonPositiveNumericKeys(e, false)}
+              onChange={(e) =>
+                setInnerQty(sanitizeNonNegativeInput(e.target.value, false))
+              }
+              className={INPUT_CLASS}
+            />
+
+            <TextInput
+              compactLabel
+              label="Cost / Purchase (PKR) *"
+              type="number"
+              inputMode="decimal"
+              min={1}
+              required
+              placeholder="Cost / Purchase"
+              value={costPrice}
+              onKeyDown={(e) => blockNonPositiveNumericKeys(e, true)}
+              onChange={(e) =>
+                setCostPrice(sanitizeNonNegativeInput(e.target.value, true))
+              }
+              className={INPUT_CLASS}
+            />
           </div>
 
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={resetFormFields}
-              style={BOX_STYLE}
-              className="px-3 text-xs font-medium cursor-pointer w-auto"
-            >
-              Clear
-            </button>
-            <button
-              type="button"
-              onClick={handleSaveItem}
-              disabled={locked}
-              style={{
-                backgroundColor: "var(--sbt-primary)",
-                color: "var(--sbt-primary-text, #ffffff)",
-                borderRadius: "var(--sbt-input-radius)",
-              }}
-              className="h-9 px-4 text-xs font-semibold disabled:opacity-40 cursor-pointer transition-colors shrink-0"
-            >
-              <span>{editingItemId ? "Update Item" : "Save Item"}</span>
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            {!editingItemId ? (
+              <div className="flex items-center gap-2">
+                <span
+                  style={{ color: "var(--sbt-text-muted)" }}
+                  className="text-[11px] font-medium"
+                >
+                  Opening Cartons (Optional):
+                </span>
+                <TextInput
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  placeholder="0"
+                  value={openingCartons}
+                  onKeyDown={(e) => blockNonPositiveNumericKeys(e, false)}
+                  onChange={(e) =>
+                    setOpeningCartons(
+                      sanitizeNonNegativeInput(e.target.value, false)
+                    )
+                  }
+                  style={{ width: "110px" }}
+                  className={INPUT_CLASS}
+                />
+              </div>
+            ) : (
+              <div />
+            )}
+
+            <div className="flex items-center gap-2">
+              <ActionButton variant="secondary" onClick={resetFormFields}>
+                Clear
+              </ActionButton>
+              <ActionButton
+                variant="primary"
+                disabled={locked}
+                onClick={handleSaveItem}
+              >
+                {editingItemId ? "Update Item" : "Save Item"}
+              </ActionButton>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Update Stock Panel */}
-      {showUpdateStock && (
+      {/* Stock In / Out / Damage / Cycle Count Panel */}
+      {activeDrawer === "ADJUST" && (
         <div style={PANEL_STYLE} className="p-3 space-y-2.5 shrink-0">
           <div
             style={{ borderBottom: "1px solid var(--sbt-border)" }}
@@ -1305,7 +2130,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
           >
             <div className="flex items-center gap-2.5 flex-wrap">
               <span className="text-xs font-bold tracking-wide uppercase">
-                Update Stock
+                Stock Adjustment & Cycle Count
               </span>
               {selectedAdjustItem && (
                 <span
@@ -1316,31 +2141,41 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                   }}
                   className="px-2 py-0.5 rounded text-[11px] tabular-nums"
                 >
-                  Current:{" "}
+                  Available:{" "}
                   <strong>
-                    {getItemTotalStock(
-                      selectedAdjustItem,
-                      adjustWhId
-                    ).toLocaleString()}
+                    {formatCleanNumber(
+                      getItemTotalStock(selectedAdjustItem, adjustWhId)
+                    )}
                   </strong>{" "}
-                  Pcs
+                  Pcs (
+                  {formatHierarchicalStockLabel(
+                    selectedAdjustItem,
+                    getItemTotalStock(selectedAdjustItem, adjustWhId)
+                  )}
+                  )
                 </span>
               )}
-              {previewIncomingPcs > 0 && (
+              {previewAdjustDeltaPcs !== 0 && (
                 <span
                   style={{
-                    backgroundColor: "var(--sbt-primary)",
-                    color: "var(--sbt-primary-text, #ffffff)",
+                    backgroundColor:
+                      previewAdjustDeltaPcs < 0
+                        ? "var(--sbt-danger)"
+                        : "var(--sbt-primary)",
+                    color: "#ffffff",
                   }}
                   className="px-2 py-0.5 rounded text-[11px] font-semibold tabular-nums"
                 >
-                  +{previewIncomingPcs.toLocaleString()} Pcs
+                  {previewAdjustDeltaPcs > 0
+                    ? `+${formatCleanNumber(previewAdjustDeltaPcs)}`
+                    : formatCleanNumber(previewAdjustDeltaPcs)}{" "}
+                  Pcs
                 </span>
               )}
             </div>
             <button
               type="button"
-              onClick={() => setShowUpdateStock(false)}
+              onClick={() => setActiveDrawer("NONE")}
               style={{ color: "var(--sbt-text-muted)" }}
               className="text-xs hover:underline cursor-pointer"
             >
@@ -1348,39 +2183,79 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end">
+            <SelectInput
+              compactLabel
+              label="Action Mode"
+              aria-label="Adjustment Mode"
+              placeholder="Select Mode"
+              value={adjustMode}
+              options={ADJUSTMENT_MODE_OPTIONS}
+              onChange={(e) =>
+                setAdjustMode(e.target.value as InventoryAdjustmentType)
+              }
+            />
+
             <div
               ref={adjustContainerRef}
-              className="flex flex-col gap-1 min-w-0 relative"
+              className="flex flex-col gap-1 min-w-0 relative lg:col-span-2"
             >
               <label
-                style={{ color: "var(--sbt-text-muted)" }}
+                style={{ color: "var(--sbt-text-main)" }}
                 className="text-[11px] font-medium"
               >
-                Select Item (No / Name)
+                Select Item (No / Barcode / Name)
               </label>
               <div className="relative flex items-center w-full">
-                <input
+                <TextInput
                   type="text"
+                  role="combobox"
+                  aria-expanded={adjustDropdownOpen}
                   aria-label="Select item to adjust"
                   value={adjustSearch}
                   onFocus={() => setAdjustDropdownOpen(true)}
                   onChange={(e) => handleAdjustSearchChange(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") {
+                    if (e.key === "ArrowDown") {
                       e.preventDefault();
-                      handleApplyAdjust();
+                      if (!adjustDropdownOpen) {
+                        setAdjustDropdownOpen(true);
+                        return;
+                      }
+                      setHighlightedAdjustIndex((prev) =>
+                        matchingAdjustItems.length === 0
+                          ? -1
+                          : (prev + 1) % matchingAdjustItems.length
+                      );
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      if (!adjustDropdownOpen) {
+                        setAdjustDropdownOpen(true);
+                        return;
+                      }
+                      setHighlightedAdjustIndex((prev) =>
+                        matchingAdjustItems.length === 0
+                          ? -1
+                          : prev <= 0
+                            ? matchingAdjustItems.length - 1
+                            : prev - 1
+                      );
+                    } else if (e.key === "Enter") {
+                      e.preventDefault();
+                      if (
+                        adjustDropdownOpen &&
+                        highlightedAdjustIndex >= 0 &&
+                        matchingAdjustItems[highlightedAdjustIndex]
+                      ) {
+                        const picked = matchingAdjustItems[highlightedAdjustIndex];
+                        handleSelectAdjustItem(picked.item, picked.itemNo);
+                      } else {
+                        handleApplyAdjust();
+                      }
                     }
                   }}
-                  placeholder="Search item no or name..."
-                  style={{
-                    ...BOX_STYLE,
-                    paddingRight: "30px",
-                    borderColor: adjustDropdownOpen
-                      ? "var(--sbt-primary)"
-                      : "var(--sbt-border)",
-                  }}
-                  className={INPUT_CLASS}
+                  placeholder="Search item no, barcode or name..."
+                  className="pr-8"
                 />
                 <button
                   type="button"
@@ -1417,29 +2292,38 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                       No matching items
                     </div>
                   ) : (
-                    matchingAdjustItems.map(({ item: it, itemNo }) => {
+                    matchingAdjustItems.map(({ item: it, itemNo }, idx) => {
                       const isSelected = it.id === adjustItemId;
-                      const isHovered = hoveredAdjustItemId === it.id;
+                      const isHighlighted =
+                        hoveredAdjustItemId === it.id ||
+                        highlightedAdjustIndex === idx;
+
                       return (
                         <button
                           key={it.id}
+                          ref={(el) => {
+                            adjustOptionRefs.current[idx] = el;
+                          }}
                           type="button"
                           role="option"
                           aria-selected={isSelected}
-                          onMouseEnter={() => setHoveredAdjustItemId(it.id)}
+                          onMouseEnter={() => {
+                            setHoveredAdjustItemId(it.id);
+                            setHighlightedAdjustIndex(idx);
+                          }}
                           onMouseLeave={() => setHoveredAdjustItemId(null)}
                           onClick={() => handleSelectAdjustItem(it, itemNo)}
                           style={{
                             backgroundColor: isSelected
                               ? "var(--sbt-primary)"
-                              : isHovered
+                              : isHighlighted
                                 ? "var(--sbt-subtle-bg)"
                                 : "transparent",
                             color: isSelected
                               ? "var(--sbt-primary-text, #ffffff)"
                               : "var(--sbt-text-main)",
                             border:
-                              !isSelected && isHovered
+                              !isSelected && isHighlighted
                                 ? "1px solid var(--sbt-primary)"
                                 : "1px solid transparent",
                             borderRadius: "var(--sbt-input-radius)",
@@ -1461,118 +2345,394 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               )}
             </div>
 
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Warehouse
-              </label>
-              <ErpSelect
-                ariaLabel="Select Warehouse for Adjustment"
-                placeholder="Select Warehouse"
-                value={adjustWhId}
-                options={warehouseOptions}
-                onChange={setAdjustWhId}
-              />
-            </div>
+            <SelectInput
+              compactLabel
+              label="Warehouse"
+              aria-label="Select Warehouse for Adjustment"
+              placeholder="Select Warehouse"
+              value={adjustWhId}
+              options={warehouseOptions}
+              onChange={(e) => setAdjustWhId(e.target.value)}
+            />
 
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Carton (+)
-              </label>
-              <input
-                type="number"
-                inputMode="numeric"
-                min={0}
-                value={adjustCartonDelta}
-                onChange={(e) =>
-                  setAdjustCartonDelta(
-                    e.target.value === ""
-                      ? ""
-                      : String(Math.max(0, Number(e.target.value)))
-                  )
-                }
-                onKeyDown={(e) => {
-                  if (e.key === "-" || e.key === "e" || e.key === "E") {
-                    e.preventDefault();
+            {adjustMode === "CYCLE_COUNT" ? (
+              <div className="lg:col-span-2">
+                <TextInput
+                  compactLabel
+                  label="Actual Physical Count (Total Pcs)"
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  value={adjustExactCountPcs}
+                  onKeyDown={(e) => {
+                    blockNonPositiveNumericKeys(e, false);
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleApplyAdjust();
+                    }
+                  }}
+                  onChange={(e) =>
+                    setAdjustExactCountPcs(
+                      sanitizeNonNegativeInput(e.target.value, false)
+                    )
                   }
+                  placeholder="Exact counted pcs in warehouse"
+                  className={INPUT_CLASS}
+                />
+              </div>
+            ) : (
+              <>
+                <TextInput
+                  compactLabel
+                  label="Carton"
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  value={adjustCartonDelta}
+                  onKeyDown={(e) => {
+                    blockNonPositiveNumericKeys(e, false);
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleApplyAdjust();
+                    }
+                  }}
+                  onChange={(e) =>
+                    setAdjustCartonDelta(
+                      sanitizeNonNegativeInput(e.target.value, false)
+                    )
+                  }
+                  placeholder="Carton"
+                  className={INPUT_CLASS}
+                />
+
+                <div className="flex flex-col gap-1 min-w-0">
+                  <label
+                    style={{ color: "var(--sbt-text-main)" }}
+                    className="text-[11px] font-medium"
+                  >
+                    Sub Unit / Loose Pcs
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <TextInput
+                      type="number"
+                      inputMode="numeric"
+                      min={0}
+                      value={adjustSubUnitDelta}
+                      onKeyDown={(e) => {
+                        blockNonPositiveNumericKeys(e, false);
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleApplyAdjust();
+                        }
+                      }}
+                      onChange={(e) =>
+                        setAdjustSubUnitDelta(
+                          sanitizeNonNegativeInput(e.target.value, false)
+                        )
+                      }
+                      placeholder="Sub"
+                      className={INPUT_CLASS}
+                    />
+                    <TextInput
+                      type="number"
+                      inputMode="numeric"
+                      min={0}
+                      value={adjustLoosePcsDelta}
+                      onKeyDown={(e) => {
+                        blockNonPositiveNumericKeys(e, false);
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleApplyAdjust();
+                        }
+                      }}
+                      onChange={(e) =>
+                        setAdjustLoosePcsDelta(
+                          sanitizeNonNegativeInput(e.target.value, false)
+                        )
+                      }
+                      placeholder="Pcs"
+                      className={INPUT_CLASS}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="w-full max-w-[460px]">
+              <TextInput
+                type="text"
+                value={adjustReason}
+                onChange={(e) => setAdjustReason(e.target.value)}
+                onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
                     handleApplyAdjust();
                   }
                 }}
-                placeholder="Carton Qty (+)"
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
+                placeholder="Reference / Note (e.g., PO-209, Supplier Receipt, Damaged Box)..."
               />
             </div>
-
-            <div className="flex flex-col gap-1 min-w-0">
-              <label
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[11px] font-medium"
-              >
-                Sub Unit Qty (+)
-              </label>
-              <input
-                type="number"
-                inputMode="numeric"
-                min={0}
-                value={adjustSubUnitDelta}
-                onChange={(e) =>
-                  setAdjustSubUnitDelta(
-                    e.target.value === ""
-                      ? ""
-                      : String(Math.max(0, Number(e.target.value)))
-                  )
-                }
-                onKeyDown={(e) => {
-                  if (e.key === "-" || e.key === "e" || e.key === "E") {
-                    e.preventDefault();
-                  }
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleApplyAdjust();
-                  }
-                }}
-                placeholder="Sub Unit Qty (+)"
-                style={BOX_STYLE}
-                className={INPUT_CLASS}
-              />
-            </div>
-
-            <div className="flex items-end">
-              <button
-                type="button"
-                onClick={handleApplyAdjust}
-                disabled={locked}
-                style={{
-                  backgroundColor: "var(--sbt-primary)",
-                  color: "var(--sbt-primary-text, #ffffff)",
-                  borderRadius: "var(--sbt-input-radius)",
-                }}
-                className="h-9 w-full px-4 text-xs font-semibold disabled:opacity-40 cursor-pointer transition-colors shrink-0"
-              >
-                <span>Update Stock</span>
-              </button>
-            </div>
+            <ActionButton
+              variant="primary"
+              disabled={locked}
+              onClick={handleApplyAdjust}
+            >
+              Post Stock Entry
+            </ActionButton>
           </div>
         </div>
       )}
 
-      {/* Filter Panel */}
-      {showFilters && (
+      {/* Inter-Warehouse Stock Transfer Panel */}
+      {activeDrawer === "TRANSFER" && (
+        <div style={PANEL_STYLE} className="p-3 space-y-2.5 shrink-0">
+          <div
+            style={{ borderBottom: "1px solid var(--sbt-border)" }}
+            className="flex items-center justify-between pb-2"
+          >
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="text-xs font-bold tracking-wide uppercase">
+                Inter-Warehouse Stock Transfer
+              </span>
+              {selectedTransferItem && (
+                <span
+                  style={{
+                    backgroundColor: "var(--sbt-subtle-bg)",
+                    color: "var(--sbt-text-main)",
+                    border: "1px solid var(--sbt-border)",
+                  }}
+                  className="px-2 py-0.5 rounded text-[11px] tabular-nums"
+                >
+                  Source Available:{" "}
+                  <strong>{formatCleanNumber(transferSourceAvailablePcs)}</strong>{" "}
+                  Pcs
+                  {transferPackHint ? ` · ${transferPackHint}` : ""}
+                </span>
+              )}
+              {previewTransferPcs > 0 && (
+                <span
+                  style={{
+                    backgroundColor: "var(--sbt-primary)",
+                    color: "var(--sbt-primary-text, #ffffff)",
+                  }}
+                  className="px-2 py-0.5 rounded text-[11px] font-semibold tabular-nums"
+                >
+                  Moving {formatCleanNumber(previewTransferPcs)} Pcs
+                </span>
+              )}
+              {transferFromWhId === transferToWhId && (
+                <span
+                  style={{ color: "var(--sbt-danger)" }}
+                  className="text-[11px] font-semibold"
+                >
+                  Source & Destination must be different
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveDrawer("NONE")}
+              style={{ color: "var(--sbt-text-muted)" }}
+              className="text-xs hover:underline cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end">
+            <div className="flex flex-col gap-1 min-w-0 lg:col-span-2">
+              <label
+                style={{ color: "var(--sbt-text-main)" }}
+                className="text-[11px] font-medium"
+              >
+                Item to Transfer
+              </label>
+              <SearchSelectDropdown
+                ariaLabel="Transfer Item"
+                placeholder="Search item no, barcode or name..."
+                value={transferSearch}
+                selectedValue={transferItemId}
+                options={transferItemOptions}
+                onChange={(text) => {
+                  setTransferSearch(text);
+                  const trimmed = text.trim().toLowerCase();
+                  if (!trimmed) {
+                    setTransferItemId("");
+                    return;
+                  }
+                  const exact = indexedItems.find(
+                    ({ item, itemNo }) =>
+                      itemNo.toLowerCase() === trimmed ||
+                      item.sku.toLowerCase() === trimmed ||
+                      (item.barcode || "").toLowerCase() === trimmed ||
+                      item.name.toLowerCase() === trimmed
+                  );
+                  if (exact) {
+                    setTransferItemId(exact.item.id);
+                  } else {
+                    setTransferItemId("");
+                  }
+                }}
+                onSelectOption={(opt) => {
+                  setTransferItemId(opt.value);
+                  setTransferSearch(
+                    opt.code ? `${opt.code} - ${opt.label}` : opt.label
+                  );
+                }}
+                onSubmitEnter={handleApplyTransfer}
+              />
+            </div>
+
+            <SelectInput
+              compactLabel
+              label="From Warehouse"
+              aria-label="From Warehouse"
+              placeholder="Source"
+              value={transferFromWhId}
+              options={warehouseOptions}
+              onChange={(e) => {
+                const nextFrom = e.target.value;
+                setTransferFromWhId(nextFrom);
+                if (nextFrom === transferToWhId) {
+                  const alt = warehouseOptions.find(
+                    (w) => w.value !== nextFrom
+                  );
+                  if (alt) setTransferToWhId(alt.value);
+                }
+              }}
+            />
+
+            <SelectInput
+              compactLabel
+              label="To Warehouse"
+              aria-label="To Warehouse"
+              placeholder="Destination"
+              value={transferToWhId}
+              options={warehouseOptions}
+              onChange={(e) => setTransferToWhId(e.target.value)}
+            />
+
+            <div className="flex flex-col gap-1 min-w-0 lg:col-span-2">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  style={{ color: "var(--sbt-text-main)" }}
+                  className="text-[11px] font-medium"
+                >
+                  Carton / Sub / Pcs
+                </label>
+                {selectedTransferItem && transferSourceAvailablePcs > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleFillMaxTransferStock}
+                    style={{ color: "var(--sbt-primary)" }}
+                    className="text-[10px] font-semibold hover:underline cursor-pointer"
+                  >
+                    Fill Available ({formatCleanNumber(transferSourceAvailablePcs)})
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <TextInput
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  value={transferCartons}
+                  onKeyDown={(e) => {
+                    blockNonPositiveNumericKeys(e, false);
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleApplyTransfer();
+                    }
+                  }}
+                  onChange={(e) =>
+                    setTransferCartons(
+                      sanitizeNonNegativeInput(e.target.value, false)
+                    )
+                  }
+                  placeholder="Ctn"
+                  className={INPUT_CLASS}
+                />
+                <TextInput
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  value={transferSubUnits}
+                  onKeyDown={(e) => {
+                    blockNonPositiveNumericKeys(e, false);
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleApplyTransfer();
+                    }
+                  }}
+                  onChange={(e) =>
+                    setTransferSubUnits(
+                      sanitizeNonNegativeInput(e.target.value, false)
+                    )
+                  }
+                  placeholder="Sub"
+                  className={INPUT_CLASS}
+                />
+                <TextInput
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  value={transferLoosePcs}
+                  onKeyDown={(e) => {
+                    blockNonPositiveNumericKeys(e, false);
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleApplyTransfer();
+                    }
+                  }}
+                  onChange={(e) =>
+                    setTransferLoosePcs(
+                      sanitizeNonNegativeInput(e.target.value, false)
+                    )
+                  }
+                  placeholder="Pcs"
+                  className={INPUT_CLASS}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="w-full max-w-[460px]">
+              <TextInput
+                type="text"
+                value={transferReason}
+                onChange={(e) => setTransferReason(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleApplyTransfer();
+                  }
+                }}
+                placeholder="Transfer Note / Gate Pass No (Optional)..."
+              />
+            </div>
+            <ActionButton
+              variant="primary"
+              disabled={locked || transferFromWhId === transferToWhId}
+              onClick={handleApplyTransfer}
+            >
+              Transfer Stock
+            </ActionButton>
+          </div>
+        </div>
+      )}
+
+      {/* Filter & Sort Panel */}
+      {activeDrawer === "FILTER" && (
         <div style={PANEL_STYLE} className="p-3 space-y-2.5 shrink-0">
           <div
             style={{ borderBottom: "1px solid var(--sbt-border)" }}
             className="flex items-center justify-between pb-2"
           >
             <span className="text-xs font-bold tracking-wide uppercase">
-              Filter Inventory
+              Filter & Sort Inventory
             </span>
             <div className="flex items-center gap-3">
               {activeFilterCount > 0 && (
@@ -1588,7 +2748,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
               )}
               <button
                 type="button"
-                onClick={() => setShowFilters(false)}
+                onClick={() => setActiveDrawer("NONE")}
                 style={{ color: "var(--sbt-text-muted)" }}
                 className="text-xs hover:underline cursor-pointer"
               >
@@ -1597,63 +2757,56 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-center">
-            <div className="relative flex items-center min-w-0">
-              <Search
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="h-3.5 w-3.5 absolute left-3 pointer-events-none"
-              />
-              <input
-                type="text"
-                aria-label="Search Inventory"
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 items-center">
+            <div className="min-w-0">
+              <SearchBar
                 value={filterSearch}
-                onChange={(e) => setFilterSearch(e.target.value)}
-                placeholder="Search item no, name, or Urdu..."
-                style={{ ...BOX_STYLE, paddingLeft: "30px" }}
-                className={INPUT_CLASS}
+                onChange={setFilterSearch}
+                placeholder="Search no, barcode, name, Urdu..."
               />
             </div>
 
             <div className="min-w-0">
-              <ErpSelect
-                ariaLabel="Filter by Category"
+              <SelectInput
+                aria-label="Filter by Category"
                 placeholder="All Categories"
                 value={selectedCategory}
                 options={categoryOptions}
-                onChange={setSelectedCategory}
+                onChange={(e) => setSelectedCategory(e.target.value)}
+              />
+            </div>
+
+            <div className="min-w-0 flex items-center gap-1.5">
+              <ArrowDownUp
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="h-3.5 w-3.5 shrink-0"
+              />
+              <SelectInput
+                aria-label="Sort Inventory"
+                placeholder="Sort By"
+                value={sortOption}
+                options={SORT_OPTIONS}
+                onChange={(e) => setSortOption(e.target.value)}
               />
             </div>
 
             <div className="grid grid-cols-3 gap-1.5">
               {(
                 [
-                  { key: "ALL", label: "All Stock" },
-                  { key: "LOW", label: "Low Stock" },
-                  { key: "OUT", label: "Out of Stock" },
+                  { key: "ALL", label: "All" },
+                  { key: "LOW", label: "Low" },
+                  { key: "OUT", label: "Out" },
                 ] as const
               ).map((tab) => {
                 const active = stockFilter === tab.key;
                 return (
-                  <button
+                  <ActionButton
                     key={tab.key}
-                    type="button"
+                    variant={active ? "primary" : "secondary"}
                     onClick={() => setStockFilter(tab.key)}
-                    style={{
-                      backgroundColor: active
-                        ? "var(--sbt-primary)"
-                        : "var(--sbt-input-bg)",
-                      color: active
-                        ? "var(--sbt-primary-text, #ffffff)"
-                        : "var(--sbt-text-main)",
-                      border: `1px solid ${
-                        active ? "var(--sbt-primary)" : "var(--sbt-border)"
-                      }`,
-                      borderRadius: "var(--sbt-input-radius)",
-                    }}
-                    className="h-9 px-2 text-xs font-semibold cursor-pointer transition-colors truncate"
                   >
                     {tab.label}
-                  </button>
+                  </ActionButton>
                 );
               })}
             </div>
@@ -1661,20 +2814,124 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         </div>
       )}
 
-      {/* Inventory Table Powered by DataTable */}
+      {/* Stock Ledger Filter & Clear Bar */}
+      {activeTab === "AUDIT_LOG" && (
+        <div
+          style={PANEL_STYLE}
+          className="p-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="w-44">
+              <SelectInput
+                aria-label="Filter Ledger by Warehouse"
+                placeholder="All Warehouses"
+                value={auditWhFilter}
+                options={ledgerWarehouseOptions}
+                onChange={(e) => setAuditWhFilter(e.target.value)}
+              />
+            </div>
+            <div className="w-48">
+              <SelectInput
+                aria-label="Filter Ledger by Movement Type"
+                placeholder="All Movements"
+                value={auditTypeFilter}
+                options={AUDIT_TYPE_OPTIONS}
+                onChange={(e) =>
+                  setAuditTypeFilter(e.target.value as AuditMovementFilter)
+                }
+              />
+            </div>
+            {(auditTypeFilter !== "ALL" || auditWhFilter !== "ALL") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuditTypeFilter("ALL");
+                  setAuditWhFilter("ALL");
+                }}
+                style={{ color: "var(--sbt-primary)" }}
+                className="text-xs font-medium inline-flex items-center gap-1 hover:underline cursor-pointer px-1"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Reset</span>
+              </button>
+            )}
+          </div>
+
+          {auditLogs.length > 0 && (
+            <ActionButton
+              variant="secondary"
+              icon={
+                <Trash2
+                  style={{ color: "var(--sbt-danger)" }}
+                  className="h-3.5 w-3.5"
+                />
+              }
+              onClick={() => setConfirmClearAuditOpen(true)}
+            >
+              Clear Log
+            </ActionButton>
+          )}
+        </div>
+      )}
+
+      {/* Main Content Grid: Stock Catalog OR Audit Ledger */}
       <div className="flex-1 min-h-0 flex flex-col">
-        <DataTable
-          columns={inventoryColumns}
-          data={inventoryTableRows}
-          getRowKey={(row) => row.item.id}
-          selectedRowKey={activeRowId}
-          onRowClick={({ item }) =>
-            setActiveRowId((prev) => (prev === item.id ? null : item.id))
-          }
-          zebra
-          maxHeightClass="h-full"
-          emptyMessage="No inventory items found."
-        />
+        {activeTab === "CATALOG" ? (
+          inventoryTableRows.length === 0 ? (
+            <div
+              style={PANEL_STYLE}
+              className="flex-1 flex flex-col items-center justify-center gap-2.5 p-6 text-center"
+            >
+              <div className="text-xs font-semibold">
+                {activeFilterCount > 0
+                  ? "No inventory items match your active filters."
+                  : "No inventory items found."}
+              </div>
+              <div className="flex items-center gap-2">
+                {activeFilterCount > 0 && (
+                  <ActionButton
+                    variant="secondary"
+                    icon={<RotateCcw className="h-3.5 w-3.5" />}
+                    onClick={resetAllFilters}
+                  >
+                    Reset Filters
+                  </ActionButton>
+                )}
+                {!locked && (
+                  <ActionButton
+                    variant="primary"
+                    icon={<Plus className="h-3.5 w-3.5" />}
+                    onClick={() => toggleDrawer("ADD_ITEM")}
+                  >
+                    Add Item
+                  </ActionButton>
+                )}
+              </div>
+            </div>
+          ) : (
+            <DataTable
+              columns={inventoryColumns}
+              data={inventoryTableRows}
+              getRowKey={(row) => row.item.id}
+              selectedRowKey={activeRowId}
+              onRowClick={({ item }) =>
+                setActiveRowId((prev) => (prev === item.id ? null : item.id))
+              }
+              zebra
+              maxHeightClass="h-full"
+              emptyMessage="No inventory items found."
+            />
+          )
+        ) : (
+          <DataTable
+            columns={auditColumns}
+            data={filteredAuditLogs}
+            getRowKey={(entry) => entry.id}
+            zebra
+            maxHeightClass="h-full"
+            emptyMessage="No stock movements match the selected filter."
+          />
+        )}
       </div>
     </div>
   );

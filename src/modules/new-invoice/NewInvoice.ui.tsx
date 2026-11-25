@@ -8,7 +8,6 @@ import {
   Hash,
   History,
   Lock,
-  Package,
   Plus,
   Printer,
   Search,
@@ -17,7 +16,7 @@ import {
   Warehouse,
   X,
 } from "lucide-react";
-import { ActionButton, SelectInput } from "@/components/ui";
+import { ActionButton, DataTable, SelectInput, type DataTableColumn } from "@/components/ui";
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
 import {
   getItemTotalStock,
@@ -325,6 +324,94 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     if (locked) return;
     setLines((prev) => prev.filter((line) => line.id !== lineId));
   };
+
+  const lineColumns: DataTableColumn<InvoiceLineItem>[] = useMemo(
+    () => [
+      {
+        key: "sku",
+        header: "SKU",
+        align: "center",
+        render: (line) => <span className="font-mono text-[11px]">{line.sku}</span>,
+      },
+      {
+        key: "name",
+        header: "Item Name",
+        align: "center",
+        render: (line) => <span className="font-medium">{line.name}</span>,
+      },
+      {
+        key: "urduName",
+        header: "Urdu Name",
+        align: "center",
+        render: (line) => (
+          <span dir="rtl" className="font-urdu text-sm">
+            {line.urduName || "—"}
+          </span>
+        ),
+      },
+      {
+        key: "unit",
+        header: "Pack / Unit",
+        align: "center",
+        render: (line) => line.unit,
+      },
+      {
+        key: "qty",
+        header: "Qty",
+        align: "center",
+        render: (line) => <span className="font-mono tabular-nums">{line.qty}</span>,
+      },
+      {
+        key: "unitPrice",
+        header: "Rate",
+        align: "center",
+        render: (line) => (
+          <span className="font-mono tabular-nums">
+            {line.unitPrice.toLocaleString()}
+          </span>
+        ),
+      },
+      {
+        key: "discountPercent",
+        header: "Disc %",
+        align: "center",
+        render: (line) => (
+          <span className="font-mono tabular-nums">{line.discountPercent}%</span>
+        ),
+      },
+      {
+        key: "lineTotal",
+        header: "Total",
+        align: "center",
+        render: (line) => (
+          <span className="font-mono tabular-nums font-semibold">
+            {line.lineTotal.toLocaleString()}
+          </span>
+        ),
+      },
+      {
+        key: "remove",
+        header: "Remove",
+        align: "center",
+        render: (line) => (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleRemoveLine(line.id);
+            }}
+            disabled={locked}
+            style={{ color: "var(--sbt-danger)" }}
+            className="inline-flex items-center justify-center p-1 rounded hover:bg-rose-500/10 disabled:opacity-40 cursor-pointer"
+            aria-label="Remove item"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        ),
+      },
+    ],
+    [locked]
+  );
 
   const handleSaveInvoice = (shouldPrint = false) => {
     if (locked) {
@@ -1047,113 +1134,16 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         </div>
       </div>
 
-      {/* Bottom Invoice Line Items Table: All Columns Centered */}
-      <div
-        style={{
-          backgroundColor: "var(--sbt-card-bg)",
-          border: "1px solid var(--sbt-border)",
-          borderRadius: "var(--sbt-card-radius)",
-        }}
-        className="flex-1 min-h-0 overflow-auto shadow-sm"
-      >
-        <table className="w-full text-center border-collapse text-xs">
-          <thead
-            style={{
-              backgroundColor: "var(--sbt-subtle-bg)",
-              borderBottom: "1px solid var(--sbt-border)",
-              color: "var(--sbt-text-muted)",
-            }}
-            className="sticky top-0 z-10 text-[11px] uppercase tracking-wider"
-          >
-            <tr>
-              <th className="py-2 px-3 font-semibold text-center">SKU</th>
-              <th className="py-2 px-3 font-semibold text-center">
-                Item Name
-              </th>
-              <th className="py-2 px-3 font-semibold text-center">
-                Urdu Name
-              </th>
-              <th className="py-2 px-3 font-semibold text-center">
-                Pack / Unit
-              </th>
-              <th className="py-2 px-3 font-semibold text-center">Qty</th>
-              <th className="py-2 px-3 font-semibold text-center">Rate</th>
-              <th className="py-2 px-3 font-semibold text-center">Disc %</th>
-              <th className="py-2 px-3 font-semibold text-center">Total</th>
-              <th className="py-2 px-3 font-semibold text-center">Remove</th>
-            </tr>
-          </thead>
-          <tbody>
-            {lines.length === 0 ? (
-              <tr>
-                <td
-                  colSpan={9}
-                  style={{ color: "var(--sbt-text-muted)" }}
-                  className="py-10 text-center align-middle"
-                >
-                  <div className="inline-flex flex-col items-center gap-1">
-                    <Package className="h-4 w-4 text-sky-400/80" />
-                    <span className="text-xs font-medium">
-                      Invoice Line Items Empty
-                    </span>
-                    <span className="text-[11px] opacity-75">
-                      Search item above, choose pack/qty/rate, and click Add to
-                      build the bill.
-                    </span>
-                  </div>
-                </td>
-              </tr>
-            ) : (
-              lines.map((line) => (
-                <tr
-                  key={line.id}
-                  style={{ borderBottom: "1px solid var(--sbt-border)" }}
-                  className="transition-colors hover:bg-white/[0.025]"
-                >
-                  <td className="py-1.5 px-3 font-mono text-[11px] text-center align-middle">
-                    {line.sku}
-                  </td>
-                  <td className="py-1.5 px-3 font-medium text-center align-middle">
-                    {line.name}
-                  </td>
-                  <td
-                    dir="rtl"
-                    className="font-urdu py-1.5 px-3 text-sm text-center align-middle"
-                  >
-                    {line.urduName || "—"}
-                  </td>
-                  <td className="py-1.5 px-3 text-center align-middle">
-                    {line.unit}
-                  </td>
-                  <td className="py-1.5 px-3 font-mono tabular-nums text-center align-middle">
-                    {line.qty}
-                  </td>
-                  <td className="py-1.5 px-3 font-mono tabular-nums text-center align-middle">
-                    {line.unitPrice.toLocaleString()}
-                  </td>
-                  <td className="py-1.5 px-3 font-mono tabular-nums text-center align-middle">
-                    {line.discountPercent}%
-                  </td>
-                  <td className="py-1.5 px-3 font-mono tabular-nums font-semibold text-center align-middle">
-                    {line.lineTotal.toLocaleString()}
-                  </td>
-                  <td className="py-1.5 px-3 text-center align-middle">
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveLine(line.id)}
-                      disabled={locked}
-                      style={{ color: "var(--sbt-danger)" }}
-                      className="inline-flex items-center justify-center p-1 rounded hover:bg-rose-500/10 disabled:opacity-40 cursor-pointer"
-                      aria-label="Remove item"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+      {/* Bottom Invoice Line Items Table Powered by DataTable */}
+      <div className="flex-1 min-h-0 flex flex-col">
+        <DataTable
+          columns={lineColumns}
+          data={lines}
+          getRowKey={(line) => line.id}
+          zebra
+          maxHeightClass="h-full"
+          emptyMessage="Invoice Line Items Empty — Search item above, choose pack/qty/rate, and click Add to build the bill."
+        />
       </div>
 
       {/* Bottom Summary & Save Actions Dock */}

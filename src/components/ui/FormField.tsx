@@ -41,19 +41,49 @@ export const TextInput: React.FC<TextInputProps> = ({
   compactLabel = false,
   className = "",
   style,
+  onMouseEnter,
+  onMouseLeave,
+  onFocus,
+  onBlur,
   ...rest
 }) => {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+
+  const isActive = hovered || focused;
+
   return (
     <FieldWrapper label={label} compactLabel={compactLabel}>
       <input
+        onMouseEnter={(e) => {
+          setHovered(true);
+          onMouseEnter?.(e);
+        }}
+        onMouseLeave={(e) => {
+          setHovered(false);
+          onMouseLeave?.(e);
+        }}
+        onFocus={(e) => {
+          setFocused(true);
+          onFocus?.(e);
+        }}
+        onBlur={(e) => {
+          setFocused(false);
+          onBlur?.(e);
+        }}
         style={{
-          backgroundColor: "var(--sbt-input-bg)",
-          borderColor: "var(--sbt-border)",
+          backgroundColor: isActive
+            ? "var(--sbt-card-bg)"
+            : "var(--sbt-input-bg)",
+          borderColor: isActive ? "var(--sbt-primary)" : "var(--sbt-border)",
+          boxShadow: isActive
+            ? "0 0 0 2px color-mix(in srgb, var(--sbt-primary) 24%, transparent)"
+            : "none",
           color: "var(--sbt-text-main)",
           borderRadius: "var(--sbt-input-radius)",
           ...style,
         }}
-        className={`w-full border px-3 py-2 text-xs focus:outline-none ${className}`}
+        className={`w-full border px-3 py-2 text-xs transition-all duration-150 focus:outline-none ${className}`}
         {...rest}
       />
     </FieldWrapper>
@@ -95,6 +125,10 @@ export const SelectInput: React.FC<SelectInputProps> = ({
   onChange,
 }) => {
   const [open, setOpen] = useState(false);
+  const [buttonHovered, setButtonHovered] = useState(false);
+  const [hoveredOptionValue, setHoveredOptionValue] = useState<string | null>(
+    null
+  );
   const [internalValue, setInternalValue] = useState<string>(
     defaultValue ?? ""
   );
@@ -108,7 +142,10 @@ export const SelectInput: React.FC<SelectInputProps> = ({
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setHoveredOptionValue(null);
+      return;
+    }
 
     const handlePointerOutside = (e: MouseEvent) => {
       if (
@@ -141,6 +178,8 @@ export const SelectInput: React.FC<SelectInputProps> = ({
     setOpen(false);
   };
 
+  const isTriggerActive = !disabled && (open || buttonHovered);
+
   return (
     <FieldWrapper label={label} compactLabel={compactLabel}>
       <div ref={containerRef} className="relative w-full min-w-0">
@@ -149,19 +188,28 @@ export const SelectInput: React.FC<SelectInputProps> = ({
           disabled={disabled}
           aria-label={ariaLabel || label || placeholder}
           aria-expanded={open}
+          onMouseEnter={() => setButtonHovered(true)}
+          onMouseLeave={() => setButtonHovered(false)}
           onClick={() => {
             if (!disabled) setOpen((prev) => !prev);
           }}
           style={{
-            backgroundColor: "var(--sbt-input-bg)",
-            borderColor: open ? "var(--sbt-primary)" : "var(--sbt-border)",
+            backgroundColor: isTriggerActive
+              ? "var(--sbt-card-bg)"
+              : "var(--sbt-input-bg)",
+            borderColor: isTriggerActive
+              ? "var(--sbt-primary)"
+              : "var(--sbt-border)",
+            boxShadow: isTriggerActive
+              ? "0 0 0 2px color-mix(in srgb, var(--sbt-primary) 24%, transparent)"
+              : "none",
             color: selectedOption
               ? "var(--sbt-text-main)"
               : "var(--sbt-text-muted)",
             borderRadius: "var(--sbt-input-radius)",
             ...style,
           }}
-          className={`w-full border px-3 py-2 text-xs flex items-center justify-between gap-2 transition-colors focus:outline-none disabled:opacity-50 ${
+          className={`w-full border px-3 py-2 text-xs flex items-center justify-between gap-2 transition-all duration-150 focus:outline-none disabled:opacity-50 ${
             disabled ? "cursor-not-allowed" : "cursor-pointer"
           } ${className}`}
         >
@@ -169,7 +217,11 @@ export const SelectInput: React.FC<SelectInputProps> = ({
             {selectedOption ? selectedOption.label : placeholder}
           </span>
           <ChevronDown
-            style={{ color: "var(--sbt-text-muted)" }}
+            style={{
+              color: isTriggerActive
+                ? "var(--sbt-primary)"
+                : "var(--sbt-text-muted)",
+            }}
             className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
               open ? "rotate-180" : ""
             }`}
@@ -198,23 +250,35 @@ export const SelectInput: React.FC<SelectInputProps> = ({
             ) : (
               options.map((opt) => {
                 const isSelected = opt.value === currentValue;
+                const isHovered = hoveredOptionValue === opt.value;
+
                 return (
                   <button
                     key={opt.value}
                     type="button"
                     role="option"
                     aria-selected={isSelected}
+                    onMouseEnter={() => setHoveredOptionValue(opt.value)}
+                    onMouseLeave={() => setHoveredOptionValue(null)}
                     onClick={() => handleSelect(opt.value)}
                     style={{
                       backgroundColor: isSelected
                         ? "var(--sbt-primary)"
-                        : "transparent",
+                        : isHovered
+                          ? "var(--sbt-subtle-bg)"
+                          : "transparent",
                       color: isSelected
                         ? "var(--sbt-primary-text, #ffffff)"
-                        : "var(--sbt-text-main)",
+                        : isHovered
+                          ? "var(--sbt-primary)"
+                          : "var(--sbt-text-main)",
+                      border:
+                        !isSelected && isHovered
+                          ? "1px solid var(--sbt-primary)"
+                          : "1px solid transparent",
                       borderRadius: "var(--sbt-input-radius)",
                     }}
-                    className="w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:opacity-90"
+                    className="w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 text-left cursor-pointer transition-all duration-150"
                   >
                     <span className="truncate font-medium">{opt.label}</span>
                     {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}

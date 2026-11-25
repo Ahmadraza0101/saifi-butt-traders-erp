@@ -10,7 +10,7 @@ export interface DataTableColumn<T> {
   render: (row: T, rowIndex: number) => React.ReactNode;
 }
 
-interface DataTableProps<T> {
+export interface DataTableProps<T> {
   columns: DataTableColumn<T>[];
   data: T[];
   getRowKey: (row: T, rowIndex: number) => string;
