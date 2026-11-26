@@ -86,6 +86,8 @@ export interface InvoiceTotals {
   withholdingAmount: number;
   previousBalance: number;
   grandTotal: number;
+  paidAmount: number;
+  balanceDue: number;
 }
 
 export interface InvoiceProfitSummary {
@@ -114,6 +116,14 @@ export interface SavedInvoiceRecord {
   ledgerBalance?: number;
   previousBalance?: number;
   paidAmount?: number;
+}
+
+export interface CustomerDirectoryOption {
+  name: string;
+  phone: string;
+  address: string;
+  balance: number;
+  source: "ledger" | "invoices";
 }
 
 export interface CustomerLedgerSummary {
@@ -188,8 +198,13 @@ export interface ThermalReceiptData {
   subTotalText: string;
   discountText: string;
   taxText: string;
+  hasTax: boolean;
   previousBalance: number;
   previousBalanceText: string;
+  paidAmount: number;
+  paidAmountText: string;
+  balanceDue: number;
+  balanceDueText: string;
   grandTotalText: string;
 }
 
@@ -313,7 +328,7 @@ function extractInvoiceReceivableAmount(inv: SavedInvoiceRecord): number {
   if (!Number.isFinite(grandTotal) || grandTotal <= 0) return 0;
 
   if (inv.paymentMode === "creditAccount") {
-    const paid = Number(rawInv.paidAmount ?? 0);
+    const paid = Number(rawInv.paidAmount ?? inv?.totals?.paidAmount ?? 0);
     return roundMoney(
       Math.max(0, grandTotal - (Number.isFinite(paid) ? paid : 0))
     );
@@ -548,21 +563,8 @@ function computeCustomerLedgerBalanceFromRecord(
   };
 }
 
-function findCustomerFromLedgerStorage(
-  customerName: string
-): ParsedLedgerCustomerMatch {
-  const normalizedQuery = normalizeCustomerKey(customerName);
-  if (!normalizedQuery || typeof window === "undefined") {
-    return {
-      found: false,
-      name: "",
-      phone: "",
-      address: "",
-      balance: 0,
-      txCount: 0,
-    };
-  }
-
+function collectLedgerRecordsFromStorage(): Record<string, unknown>[] {
+  if (typeof window === "undefined") return [];
   const candidateRecords: Record<string, unknown>[] = [];
 
   try {
@@ -610,14 +612,28 @@ function findCustomerFromLedgerStorage(
     // ignore storage read errors
   }
 
-  let exactMatch: {
-    rec: Record<string, unknown>;
-    name: string;
-    phone: string;
-    address: string;
-  } | null = null;
+  return candidateRecords;
+}
 
-  let prefixMatch: {
+function findCustomerFromLedgerStorage(
+  customerName: string
+): ParsedLedgerCustomerMatch {
+  const normalizedQuery = normalizeCustomerKey(customerName);
+  const queryDigits = normalizeAsciiDigits(customerName);
+  if ((!normalizedQuery && !queryDigits) || typeof window === "undefined") {
+    return {
+      found: false,
+      name: "",
+      phone: "",
+      address: "",
+      balance: 0,
+      txCount: 0,
+    };
+  }
+
+  const candidateRecords = collectLedgerRecordsFromStorage();
+
+  let exactMatch: {
     rec: Record<string, unknown>;
     name: string;
     phone: string;
@@ -629,31 +645,29 @@ function findCustomerFromLedgerStorage(
       rec.name ?? rec.customerName ?? rec.shopName ?? rec.title ?? ""
     ).trim();
     const normName = normalizeCustomerKey(rawName);
-    if (!normName) continue;
-
     const phone = formatPakistaniMobileInput(
       rec.phone ?? rec.mobile ?? rec.whatsapp ?? rec.contact ?? ""
     );
+    const recDigits = normalizeAsciiDigits(phone);
+
+    const nameMatches = Boolean(normalizedQuery && normName === normalizedQuery);
+    const phoneMatches = Boolean(
+      !normalizedQuery &&
+        queryDigits.length >= 7 &&
+        recDigits.endsWith(queryDigits)
+    );
+
+    if (!nameMatches && !phoneMatches) continue;
+
     const address = String(
       rec.address ?? rec.shopAddress ?? rec.city ?? rec.location ?? ""
     ).trim();
 
-    if (normName === normalizedQuery) {
-      exactMatch = { rec, name: rawName, phone, address };
-      break;
-    }
-
-    if (
-      !prefixMatch &&
-      normalizedQuery.length >= 2 &&
-      normName.startsWith(normalizedQuery)
-    ) {
-      prefixMatch = { rec, name: rawName, phone, address };
-    }
+    exactMatch = { rec, name: rawName, phone, address };
+    break;
   }
 
-  const chosen = exactMatch || prefixMatch;
-  if (!chosen) {
+  if (!exactMatch) {
     return {
       found: false,
       name: "",
@@ -664,17 +678,91 @@ function findCustomerFromLedgerStorage(
     };
   }
 
-  const calc = computeCustomerLedgerBalanceFromRecord(chosen.rec);
+  const calc = computeCustomerLedgerBalanceFromRecord(exactMatch.rec);
 
   return {
     found: true,
-    name: chosen.name,
-    phone: chosen.phone,
-    address: chosen.address,
+    name: exactMatch.name,
+    phone: exactMatch.phone,
+    address: exactMatch.address,
     balance: calc.balance,
     txCount: calc.txCount,
     lastDate: calc.lastDate,
   };
+}
+
+export function searchCustomerDirectory(params: {
+  invoices: SavedInvoiceRecord[] | undefined | null;
+  query: string;
+  limit?: number;
+}): CustomerDirectoryOption[] {
+  const q = normalizeCustomerKey(params.query);
+  const qDigits = normalizeAsciiDigits(params.query);
+  const limit = Math.max(1, params.limit ?? 8);
+  const byKey = new Map<string, CustomerDirectoryOption>();
+
+  for (const rec of collectLedgerRecordsFromStorage()) {
+    const rawName = String(
+      rec.name ?? rec.customerName ?? rec.shopName ?? rec.title ?? ""
+    ).trim();
+    const key = normalizeCustomerKey(rawName);
+    if (!key) continue;
+    const calc = computeCustomerLedgerBalanceFromRecord(rec);
+    byKey.set(key, {
+      name: rawName,
+      phone: formatPakistaniMobileInput(
+        rec.phone ?? rec.mobile ?? rec.whatsapp ?? rec.contact ?? ""
+      ),
+      address: String(
+        rec.address ?? rec.shopAddress ?? rec.city ?? rec.location ?? ""
+      ).trim(),
+      balance: calc.balance,
+      source: "ledger",
+    });
+  }
+
+  for (const inv of Array.isArray(params.invoices) ? params.invoices : []) {
+    if (!inv) continue;
+    const rawName = String(inv.customerName ?? "").trim();
+    const key = normalizeCustomerKey(rawName);
+    if (!key || key === "walk-in customer") continue;
+    const existing = byKey.get(key);
+    const due = extractInvoiceReceivableAmount(inv);
+    if (!existing) {
+      byKey.set(key, {
+        name: rawName,
+        phone: formatPakistaniMobileInput(inv.customerPhone),
+        address: extractCustomerAddressFromInvoice(inv),
+        balance: due,
+        source: "invoices",
+      });
+    } else {
+      if (!existing.phone && inv.customerPhone) {
+        existing.phone = formatPakistaniMobileInput(inv.customerPhone);
+      }
+      const addr = extractCustomerAddressFromInvoice(inv);
+      if (!existing.address && addr) {
+        existing.address = addr;
+      }
+      if (existing.source === "invoices") {
+        existing.balance = roundMoney(existing.balance + due);
+      }
+    }
+  }
+
+  const all = Array.from(byKey.values());
+  if (!q) return all.slice(0, limit);
+
+  return all
+    .filter((entry) => {
+      const nameMatch = normalizeCustomerKey(entry.name).includes(q);
+      const phoneMatch =
+        qDigits.length >= 3 &&
+        normalizeAsciiDigits(entry.phone).includes(qDigits);
+      const addrMatch = normalizeCustomerKey(entry.address).includes(q);
+      return nameMatch || phoneMatch || addrMatch;
+    })
+    .slice(0, limit);
 }
 
 export function findCustomerLedgerBalanceFromHistory(params: {
@@ -701,20 +789,11 @@ export function findCustomerLedgerBalanceFromHistory(params: {
     (inv) => inv && normalizeCustomerKey(inv.customerName) === normalizedName
   );
 
-  const matchedInvoices =
-    exactMatches.length > 0
-      ? exactMatches
-      : normalizedName.length >= 2
-        ? history.filter((inv) =>
-            normalizeCustomerKey(inv?.customerName).startsWith(normalizedName)
-          )
-        : [];
-
   let invoiceDue = 0;
   let latestTime = -Infinity;
   let lastInvoiceDate: string | undefined = ledgerCustomer.lastDate;
 
-  for (const inv of matchedInvoices) {
+  for (const inv of exactMatches) {
     invoiceDue += extractInvoiceReceivableAmount(inv);
     const t = inv.dateIso ? new Date(inv.dateIso).getTime() : 0;
     if (!Number.isNaN(t) && t >= latestTime) {
@@ -723,21 +802,18 @@ export function findCustomerLedgerBalanceFromHistory(params: {
     }
   }
 
-  const resolvedBalance =
-    ledgerCustomer.found && ledgerCustomer.balance > 0
-      ? ledgerCustomer.balance
-      : roundMoney(Math.max(0, invoiceDue));
+  const resolvedBalance = ledgerCustomer.found
+    ? ledgerCustomer.balance
+    : roundMoney(Math.max(0, invoiceDue));
 
   const hasLedgerData =
-    ledgerCustomer.found ||
-    matchedInvoices.length > 0 ||
-    resolvedBalance > 0;
+    ledgerCustomer.found || exactMatches.length > 0 || resolvedBalance > 0;
 
   return {
     hasLedgerData,
     previousBalance: resolvedBalance,
     invoiceCount:
-      ledgerCustomer.txCount > 0 ? ledgerCustomer.txCount : matchedInvoices.length,
+      ledgerCustomer.txCount > 0 ? ledgerCustomer.txCount : exactMatches.length,
     lastInvoiceDate,
   };
 }
@@ -798,21 +874,10 @@ export function findCustomerDetailsFromHistory(params: {
   let exactPhoneTime = -Infinity;
   let exactAddressTime = -Infinity;
 
-  let partialPhone = "";
-  let partialAddress = "";
-  let partialPhoneTime = -Infinity;
-  let partialAddressTime = -Infinity;
-
   for (const inv of history) {
     if (!inv) continue;
     const invCustomer = normalizeCustomerKey(inv.customerName);
-    if (!invCustomer) continue;
-
-    const isExact = invCustomer === normalizedName;
-    const isPrefix =
-      normalizedName.length >= 2 && invCustomer.startsWith(normalizedName);
-
-    if (!isExact && !isPrefix) continue;
+    if (!invCustomer || invCustomer !== normalizedName) continue;
 
     const invTime = inv.dateIso ? new Date(inv.dateIso).getTime() : 0;
     const effectiveTime = Number.isNaN(invTime) ? 0 : invTime;
@@ -820,30 +885,19 @@ export function findCustomerDetailsFromHistory(params: {
     const candidatePhone = formatPakistaniMobileInput(inv.customerPhone);
     const candidateAddress = extractCustomerAddressFromInvoice(inv);
 
-    if (isExact) {
-      if (candidatePhone && effectiveTime >= exactPhoneTime) {
-        exactPhoneTime = effectiveTime;
-        exactPhone = candidatePhone;
-      }
-      if (candidateAddress && effectiveTime >= exactAddressTime) {
-        exactAddressTime = effectiveTime;
-        exactAddress = candidateAddress;
-      }
-    } else if (isPrefix) {
-      if (candidatePhone && effectiveTime >= partialPhoneTime) {
-        partialPhoneTime = effectiveTime;
-        partialPhone = candidatePhone;
-      }
-      if (candidateAddress && effectiveTime >= partialAddressTime) {
-        partialAddressTime = effectiveTime;
-        partialAddress = candidateAddress;
-      }
+    if (candidatePhone && effectiveTime >= exactPhoneTime) {
+      exactPhoneTime = effectiveTime;
+      exactPhone = candidatePhone;
+    }
+    if (candidateAddress && effectiveTime >= exactAddressTime) {
+      exactAddressTime = effectiveTime;
+      exactAddress = candidateAddress;
     }
   }
 
   return {
-    phone: exactPhone || partialPhone,
-    address: exactAddress || partialAddress,
+    phone: exactPhone,
+    address: exactAddress,
   };
 }
 
@@ -935,7 +989,38 @@ export function normalizePackUnitMode(
   mode: unknown,
   fallback: SellingUnitMode = "pcs"
 ): SellingUnitMode {
-  return isValidPackUnitMode(mode) ? mode : fallback;
+  if (isValidPackUnitMode(mode)) return mode;
+  const cleaned = String(mode ?? "")
+    .trim()
+    .toLowerCase();
+  if (cleaned === "box" || cleaned === "boxes" || cleaned.startsWith("box "))
+    return "box";
+  if (cleaned === "jar" || cleaned === "jars" || cleaned.startsWith("jar "))
+    return "jar";
+  if (
+    cleaned === "sack" ||
+    cleaned === "sacks" ||
+    cleaned === "bag" ||
+    cleaned === "bags" ||
+    cleaned.startsWith("sack ") ||
+    cleaned.startsWith("bag ")
+  )
+    return "sack";
+  if (
+    cleaned === "dozen" ||
+    cleaned === "dozens" ||
+    cleaned === "dzn" ||
+    cleaned.startsWith("dozen ")
+  )
+    return "dozen";
+  if (
+    cleaned === "pcs" ||
+    cleaned === "pc" ||
+    cleaned === "piece" ||
+    cleaned === "pieces"
+  )
+    return "pcs";
+  return fallback;
 }
 
 export function normalizeDiscountPercent(_value: unknown): number {
@@ -1046,16 +1131,19 @@ export function getSalesChannelLabel(channelValue?: string): string {
   return matched ? matched.label : "Order Booker";
 }
 
-function getPackMultiplierFromBreakdown(
+export function getPackMultiplierFromBreakdown(
   item: InventoryItemRecord | null,
   mode: SellingUnitMode
 ): number {
-  if (mode === "pcs" || !item) return 1;
+  const normalized = normalizePackUnitMode(mode, "pcs");
+  if (normalized === "pcs" || !item) return 1;
 
   const rawItem = item as InventoryItemRecord & Record<string, unknown>;
   const breakdown = getItemUnitBreakdown(item, 0);
   const masterLabel = (breakdown.masterUnitLabel || "").toLowerCase();
   const subLabel = (breakdown.subUnitLabel || "").toLowerCase();
+  const baseUnitLabel = String(rawItem.unit || "").toLowerCase();
+
   const masterMult =
     breakdown.totalPcsPerMaster > 1
       ? breakdown.totalPcsPerMaster
@@ -1069,29 +1157,34 @@ function getPackMultiplierFromBreakdown(
         ? Number(rawItem.pcsPerSubUnit ?? rawItem.innerPcs ?? 1)
         : 1;
 
-  if (mode === "box") {
+  if (normalized === "box") {
     if (subLabel.includes("box") && subMult > 1) return subMult;
     if (masterLabel.includes("box") && masterMult > 1) return masterMult;
-    if (subMult > 1) return subMult;
-    if (masterMult > 1) return masterMult;
+    if (baseUnitLabel.includes("box") && subMult > 1) return subMult;
     return 1;
   }
 
-  if (mode === "jar") {
+  if (normalized === "jar") {
     if (subLabel.includes("jar") && subMult > 1) return subMult;
     if (masterLabel.includes("jar") && masterMult > 1) return masterMult;
-    if (subMult > 1) return subMult;
+    if (baseUnitLabel.includes("jar") && subMult > 1) return subMult;
     return 1;
   }
 
-  if (mode === "sack") {
-    if (masterLabel.includes("sack") && masterMult > 1) return masterMult;
-    if (subLabel.includes("sack") && subMult > 1) return subMult;
-    if (masterMult > 1) return masterMult;
+  if (normalized === "sack") {
+    if (masterLabel.includes("sack") || masterLabel.includes("bag")) {
+      return masterMult > 1 ? masterMult : 1;
+    }
+    if (subLabel.includes("sack") || subLabel.includes("bag")) {
+      return subMult > 1 ? subMult : 1;
+    }
+    if (baseUnitLabel.includes("sack") || baseUnitLabel.includes("bag")) {
+      return masterMult > 1 ? masterMult : 1;
+    }
     return 1;
   }
 
-  if (mode === "dozen") {
+  if (normalized === "dozen") {
     if (
       (subLabel.includes("dozen") || subLabel.includes("dzn")) &&
       subMult > 1
@@ -1108,6 +1201,18 @@ function getPackMultiplierFromBreakdown(
   }
 
   return 1;
+}
+
+export function formatLinePackDisplayLabel(
+  baseLabel: string,
+  multiplier: number
+): string {
+  const cleanLabel = String(baseLabel || "Pcs").trim();
+  const mult = Number(multiplier || 1);
+  if (mult > 1 && !/\(×/i.test(cleanLabel)) {
+    return `${cleanLabel} (×${formatCleanNumber(mult)} pcs)`;
+  }
+  return cleanLabel;
 }
 
 export function getSellingModeOptions(
@@ -1156,13 +1261,14 @@ export function resolveItemUnitCostForMode(
         : 1;
 
   const normalizedMode = normalizePackUnitMode(sellingMode, "pcs");
+  const packMult = getPackMultiplierFromBreakdown(item, normalizedMode);
 
   if (normalizedMode === "pcs") {
-    if (subUnitCost > 0) {
-      return roundMoney(subUnitCost / pcsPerSubUnit);
-    }
     if (explicitPcCost > 0) {
       return roundMoney(explicitPcCost);
+    }
+    if (subUnitCost > 0) {
+      return roundMoney(subUnitCost / pcsPerSubUnit);
     }
     if (basePurchaseCost > 0) {
       return roundMoney(
@@ -1174,15 +1280,23 @@ export function resolveItemUnitCostForMode(
     return 0;
   }
 
+  if (packMult > 1) {
+    if (explicitPcCost > 0) {
+      return roundMoney(explicitPcCost * packMult);
+    }
+    if (subUnitCost > 0 && pcsPerSubUnit > 1) {
+      return roundMoney((subUnitCost / pcsPerSubUnit) * packMult);
+    }
+    if (basePurchaseCost > 0 && pcsPerSubUnit > 1) {
+      return roundMoney((basePurchaseCost / pcsPerSubUnit) * packMult);
+    }
+  }
+
   if (subUnitCost > 0) {
     return roundMoney(subUnitCost);
   }
   if (basePurchaseCost > 0) {
     return roundMoney(basePurchaseCost);
-  }
-  if (explicitPcCost > 0) {
-    const mult = getPackMultiplierFromBreakdown(item, normalizedMode);
-    return roundMoney(explicitPcCost * mult);
   }
 
   return 0;
@@ -1300,6 +1414,15 @@ export function validateSaleRateAgainstCost(params: {
   const netSaleForQty = roundMoney(safeRate * safeQty);
 
   if (unitCost <= 0) {
+    if (safeRate <= 0) {
+      return {
+        ok: false,
+        unitCost: 0,
+        totalCostForQty: 0,
+        totalSaleForQty: 0,
+        error: `${modeLabel} sale rate must be greater than 0.`,
+      };
+    }
     return {
       ok: true,
       unitCost: 0,
@@ -1308,36 +1431,18 @@ export function validateSaleRateAgainstCost(params: {
     };
   }
 
-  if (normalizedMode === "pcs") {
-    if (safeRate <= unitCost + 1e-6 || netSaleForQty <= totalCostForQty + 1e-6) {
-      return {
-        ok: false,
-        unitCost,
-        totalCostForQty,
-        totalSaleForQty: netSaleForQty,
-        error: `Sale rate cannot be less than or equal to cost! Per-Pc Cost: ${currencySymbol} ${formatCleanNumber(
-          unitCost
-        )} | Cost for ${formatCleanNumber(
-          safeQty
-        )} Pcs: ${currencySymbol} ${formatCleanNumber(
-          totalCostForQty
-        )} (Your Total: ${currencySymbol} ${formatCleanNumber(netSaleForQty)}).`,
-      };
-    }
-  } else {
-    if (safeRate <= unitCost + 1e-6 || netSaleForQty <= totalCostForQty + 1e-6) {
-      return {
-        ok: false,
-        unitCost,
-        totalCostForQty,
-        totalSaleForQty: netSaleForQty,
-        error: `${modeLabel} sale rate (${currencySymbol} ${formatCleanNumber(
-          safeRate
-        )}) cannot be less than or equal to ${modeLabel} cost price (${currencySymbol} ${formatCleanNumber(
-          unitCost
-        )}).`,
-      };
-    }
+  if (safeRate <= unitCost + 1e-6 || netSaleForQty <= totalCostForQty + 1e-6) {
+    return {
+      ok: false,
+      unitCost,
+      totalCostForQty,
+      totalSaleForQty: netSaleForQty,
+      error: `${modeLabel} sale rate (${currencySymbol} ${formatCleanNumber(
+        safeRate
+      )}) cannot be less than or equal to ${modeLabel} cost price (${currencySymbol} ${formatCleanNumber(
+        unitCost
+      )}).`,
+    };
   }
 
   return {
@@ -1354,31 +1459,41 @@ export function formatInvoiceNumber(
   existingInvoices?: SavedInvoiceRecord[] | null
 ): string {
   const list = Array.isArray(existingInvoices) ? existingInvoices : null;
+  const usedNumbers = new Set<number>();
 
   if (list !== null) {
-    if (list.length === 0) {
-      return "01";
-    }
-    let maxSeq = 0;
     for (const inv of list) {
       const digits = String(inv?.invoiceNumber ?? "").replace(/\D/g, "");
       const num = digits ? Number(digits) : 0;
-      if (Number.isFinite(num) && num > maxSeq) {
-        maxSeq = Math.floor(num);
+      if (Number.isFinite(num) && num > 0) {
+        usedNumbers.add(Math.floor(num));
       }
     }
-    const nextSeq = maxSeq + 1;
-    return nextSeq < 10 ? `0${nextSeq}` : String(nextSeq);
   }
 
   const rawSeq = Number(settings?.billing?.nextInvoiceSequence ?? 1);
   const isLegacyDemoDefault = rawSeq >= 1000;
-  const seq =
+  const settingsSeq =
     !Number.isFinite(rawSeq) || rawSeq <= 0 || isLegacyDemoDefault
       ? 1
       : Math.floor(rawSeq);
 
-  return seq < 10 ? `0${seq}` : String(seq);
+  let maxUsed = 0;
+  for (const n of usedNumbers) {
+    if (n > maxUsed) maxUsed = n;
+  }
+
+  const candidateSeq =
+    list !== null
+      ? Math.max(maxUsed + 1, list.length === 0 ? settingsSeq : 1)
+      : settingsSeq;
+
+  let finalSeq = candidateSeq;
+  while (usedNumbers.has(finalSeq)) {
+    finalSeq += 1;
+  }
+
+  return finalSeq < 10 ? `0${finalSeq}` : String(finalSeq);
 }
 
 export function formatHistoryDate(dateIso?: string): string {
@@ -1562,6 +1677,10 @@ export function buildInvoiceLineFromCatalog(
 
   const unitPrice = normalizeNonNegativeRate(openSalePrice);
   const rawAmount = safeQty * unitPrice;
+  const formattedLabel = formatLinePackDisplayLabel(
+    chosenMode.label,
+    chosenMode.multiplier
+  );
 
   return {
     id: `line-${item.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1569,9 +1688,9 @@ export function buildInvoiceLineFromCatalog(
     sku: item.sku,
     name: item.name,
     urduName: item.urduName,
-    unit: chosenMode.label,
+    unit: formattedLabel,
     sellingMode: chosenMode.mode,
-    packLabel: chosenMode.label,
+    packLabel: formattedLabel,
     packMultiplier: chosenMode.multiplier,
     qty: safeQty,
     unitPrice,
@@ -1593,6 +1712,7 @@ export function recalculateInvoiceLine(
       | "unit"
       | "packLabel"
       | "packMultiplier"
+      | "availableStock"
     >
   >
 ): InvoiceLineItem {
@@ -1606,13 +1726,6 @@ export function recalculateInvoiceLine(
     patch.sellingMode ?? line.sellingMode,
     "pcs"
   );
-  const nextLabel =
-    patch.packLabel ??
-    patch.unit ??
-    PACK_UNIT_DEFINITIONS.find((d) => d.mode === nextMode)?.label ??
-    line.packLabel ??
-    line.unit ??
-    "Pcs";
   const nextMultiplier =
     patch.packMultiplier !== undefined
       ? Math.max(1, Number(patch.packMultiplier || 1))
@@ -1620,6 +1733,15 @@ export function recalculateInvoiceLine(
         ? 1
         : Math.max(1, Number(line.packMultiplier || 1));
 
+  const rawBaseLabel =
+    patch.packLabel ??
+    patch.unit ??
+    PACK_UNIT_DEFINITIONS.find((d) => d.mode === nextMode)?.label ??
+    line.packLabel ??
+    line.unit ??
+    "Pcs";
+
+  const nextLabel = formatLinePackDisplayLabel(rawBaseLabel, nextMultiplier);
   const gross = qty * unitPrice;
 
   return {
@@ -1634,6 +1756,27 @@ export function recalculateInvoiceLine(
     discountPercent: 0,
     lineTotal: Math.max(0, roundMoney(gross)),
   };
+}
+
+export function syncLinesStockForWarehouse(params: {
+  lines: InvoiceLineItem[];
+  catalogItems: InventoryItemRecord[];
+  warehouseId: string;
+}): InvoiceLineItem[] {
+  const { lines, catalogItems, warehouseId } = params;
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  const catalog = Array.isArray(catalogItems) ? catalogItems : [];
+
+  return lines.map((line) => {
+    const matched = catalog.find((c) => c.id === line.itemId);
+    if (!matched) return line;
+    const nextStock = getItemTotalStock(matched, warehouseId);
+    if (line.availableStock === nextStock) return line;
+    return {
+      ...line,
+      availableStock: nextStock,
+    };
+  });
 }
 
 export function upsertInvoiceLineItem(params: {
@@ -1825,7 +1968,9 @@ export function resetItemEntryAfterAdd(params: {
 export function calculateInvoiceTotals(
   lines: InvoiceLineItem[],
   settings: ErpSettingsState,
-  previousBalance = 0
+  previousBalance = 0,
+  paymentMode: InvoicePaymentModeKey = "cash",
+  rawPaidAmount?: number
 ): InvoiceTotals {
   let subTotal = 0;
 
@@ -1854,6 +1999,17 @@ export function calculateInvoiceTotals(
   );
   const grandTotal = roundMoney(currentInvoiceNet + safePreviousBalance);
 
+  const normalizedPaid =
+    rawPaidAmount !== undefined &&
+    rawPaidAmount !== null &&
+    Number.isFinite(Number(rawPaidAmount))
+      ? roundMoney(Math.max(0, Math.min(grandTotal, Number(rawPaidAmount))))
+      : paymentMode === "creditAccount"
+        ? 0
+        : grandTotal;
+
+  const balanceDue = roundMoney(Math.max(0, grandTotal - normalizedPaid));
+
   return {
     subTotal: roundMoney(subTotal),
     totalDiscount: 0,
@@ -1862,6 +2018,8 @@ export function calculateInvoiceTotals(
     withholdingAmount: roundMoney(withholdingAmount),
     previousBalance: safePreviousBalance,
     grandTotal,
+    paidAmount: normalizedPaid,
+    balanceDue,
   };
 }
 
@@ -1940,6 +2098,7 @@ export function validateAndBuildInvoice(params: {
   customerPhone: string;
   customerAddress?: string;
   previousBalance?: number;
+  paidAmount?: number;
   salesAgentId: string;
   paymentMode: InvoicePaymentModeKey;
   lines: InvoiceLineItem[];
@@ -1960,6 +2119,7 @@ export function validateAndBuildInvoice(params: {
     customerPhone,
     customerAddress = "",
     previousBalance,
+    paidAmount,
     salesAgentId,
     paymentMode,
     lines,
@@ -2030,15 +2190,7 @@ export function validateAndBuildInvoice(params: {
 
     for (const [itemId, req] of requiredByItemId.entries()) {
       const catItem = sourceCatalog.find((c) => c.id === itemId) || null;
-      const fallbackStock = lines
-        .filter((l) => l.itemId === itemId)
-        .reduce(
-          (maxVal, l) => Math.max(maxVal, Number(l.availableStock || 0)),
-          0
-        );
-      const currentWhStock = catItem
-        ? getItemTotalStock(catItem, warehouseId)
-        : fallbackStock;
+      const currentWhStock = catItem ? getItemTotalStock(catItem, warehouseId) : 0;
 
       if (req.requiredBaseQty > currentWhStock + 1e-6) {
         return {
@@ -2063,7 +2215,13 @@ export function validateAndBuildInvoice(params: {
           customerName: resolvedCustomerName,
         }).previousBalance;
 
-  const totals = calculateInvoiceTotals(lines, settings, resolvedPrevBalance);
+  const totals = calculateInvoiceTotals(
+    lines,
+    settings,
+    resolvedPrevBalance,
+    paymentMode,
+    paidAmount
+  );
   const profitSummary = calculateInvoiceProfitSummary({
     lines,
     catalogItems: sourceCatalog,
@@ -2158,7 +2316,8 @@ export function validateAndBuildInvoice(params: {
     totalProfit: profitSummary.totalProfit,
     notes: notes.trim(),
     previousBalance: resolvedPrevBalance,
-    balanceDue: paymentMode === "creditAccount" ? totals.grandTotal : 0,
+    paidAmount: totals.paidAmount,
+    balanceDue: totals.balanceDue,
   };
 
   return {
@@ -2224,6 +2383,23 @@ export function buildThermalReceiptData(params: {
   const resolvedPrevBalance = roundMoney(Math.max(0, Number(rawPrevBal || 0)));
 
   const grandTotal = roundMoney(netCurrentBill + resolvedPrevBalance);
+  const paidAmount = roundMoney(
+    Math.max(
+      0,
+      Math.min(
+        grandTotal,
+        Number(invoice.totals?.paidAmount ?? invoice.paidAmount ?? grandTotal)
+      )
+    )
+  );
+  const balanceDue = roundMoney(
+    Math.max(
+      0,
+      Number(
+        invoice.totals?.balanceDue ?? invoice.balanceDue ?? grandTotal - paidAmount
+      )
+    )
+  );
 
   const resolvedWarehouse =
     warehouseLabel ||
@@ -2248,7 +2424,7 @@ export function buildThermalReceiptData(params: {
     const qtyVal = Number(line.qty || 0);
     sumQty = roundQty(sumQty + qtyVal);
     const packStr = line.unit || line.packLabel || "";
-    const metaText = packStr && packStr !== "Pcs" ? packStr : "";
+    const metaText = packStr && !/^pcs$/i.test(packStr) ? packStr : "";
 
     return {
       id: line.id || `r-line-${index}`,
@@ -2285,8 +2461,13 @@ export function buildThermalReceiptData(params: {
     subTotalText: `${currencySymbol} ${subTotal.toLocaleString()}`,
     discountText: "",
     taxText: `${currencySymbol} ${totalTax.toLocaleString()}`,
+    hasTax: totalTax > 0,
     previousBalance: resolvedPrevBalance,
     previousBalanceText: `${currencySymbol} ${resolvedPrevBalance.toLocaleString()}`,
+    paidAmount,
+    paidAmountText: `${currencySymbol} ${paidAmount.toLocaleString()}`,
+    balanceDue,
+    balanceDueText: `${currencySymbol} ${balanceDue.toLocaleString()}`,
     grandTotalText: `${currencySymbol} ${grandTotal.toLocaleString()}`,
   };
 }
@@ -2423,12 +2604,35 @@ export function build80mmReceiptHtml(
     </div>
   `;
 
+  const taxRow = receipt.hasTax
+    ? `
+      <div class="total-row">
+        <span>Tax</span>
+        <span class="bold">${escapeReceiptHtml(receipt.taxText)}</span>
+      </div>
+    `
+    : "";
+
   const ledgerDueRow =
     Number(receipt.previousBalance || 0) > 0
       ? `
         <div class="total-row ledger-row">
           <span>Ledger Due</span>
           <span class="bold">${escapeReceiptHtml(receipt.previousBalanceText)}</span>
+        </div>
+      `
+      : "";
+
+  const settlementRows =
+    Number(receipt.balanceDue || 0) > 0
+      ? `
+        <div class="total-row ledger-row">
+          <span>Paid Now</span>
+          <span class="bold">${escapeReceiptHtml(receipt.paidAmountText)}</span>
+        </div>
+        <div class="total-row">
+          <span>Balance Due</span>
+          <span class="bold">${escapeReceiptHtml(receipt.balanceDueText)}</span>
         </div>
       `
       : "";
@@ -2463,21 +2667,21 @@ export function build80mmReceiptHtml(
       @media print {
         html,
         body {
-          width: 76mm !important;
-          max-width: 76mm !important;
-          margin: 0 auto !important;
-          padding: 0 !important;
+          width: 76mm;
+          max-width: 76mm;
+          margin: 0 auto;
+          padding: 0;
         }
         .invoice-frame {
-          width: 100% !important;
-          max-width: 72mm !important;
-          margin: 0 auto !important;
+          width: 100%;
+          max-width: 72mm;
+          margin: 0 auto;
         }
       }
       * {
         box-sizing: border-box;
-        color: #000000 !important;
-        background: #ffffff !important;
+        color: #000000;
+        background: #ffffff;
         overflow-wrap: anywhere;
         word-break: break-word;
         -webkit-print-color-adjust: exact;
@@ -2589,7 +2793,7 @@ export function build80mmReceiptHtml(
       th,
       td {
         padding: 2.2px 0.7px;
-        text-align: center !important;
+        text-align: center;
         vertical-align: middle;
         border-right: 1px solid #000000;
         color: #000000;
@@ -2650,7 +2854,7 @@ export function build80mmReceiptHtml(
       th.col-urdu,
       .urdu-cell,
       .urdu-text {
-        font-family: ${URDU_FONT_FAMILY_STACK} !important;
+        font-family: ${URDU_FONT_FAMILY_STACK};
       }
       .urdu-text {
         display: inline-block;
@@ -2738,7 +2942,7 @@ export function build80mmReceiptHtml(
       }
       .urdu-footer {
         margin-top: 2px;
-        font-family: ${URDU_FONT_FAMILY_STACK} !important;
+        font-family: ${URDU_FONT_FAMILY_STACK};
         font-size: 10.2px;
         font-weight: 700;
         line-height: 1.55;
@@ -2780,11 +2984,13 @@ export function build80mmReceiptHtml(
           <span>Subtotal</span>
           <span class="bold">${escapeReceiptHtml(receipt.subTotalText)}</span>
         </div>
+        ${taxRow}
         ${ledgerDueRow}
         <div class="grand-total">
           <span>GRAND TOTAL</span>
           <span>${escapeReceiptHtml(receipt.grandTotalText)}</span>
         </div>
+        ${settlementRows}
         ${notesLine}
       </div>
 
