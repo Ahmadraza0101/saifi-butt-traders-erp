@@ -12,7 +12,7 @@ import {
 } from "@/modules/inventory/Inventory.logic";
 
 export type InvoicePaymentModeKey = PaymentModeKey;
-export type SellingUnitMode = "box" | "jar" | "sack" | "pcs";
+export type SellingUnitMode = "box" | "jar" | "sack" | "dozen" | "pcs";
 export type SalesChannelValue =
   | "order_booker"
   | "direct_counter"
@@ -28,6 +28,7 @@ export const PACK_UNIT_DEFINITIONS: { mode: SellingUnitMode; label: string }[] =
   { mode: "box", label: "Box" },
   { mode: "jar", label: "Jar" },
   { mode: "sack", label: "Sack" },
+  { mode: "dozen", label: "Dozen" },
   { mode: "pcs", label: "Pcs" },
 ];
 
@@ -81,6 +82,7 @@ export interface SavedInvoiceRecord {
   warehouseId: string;
   customerName: string;
   customerPhone: string;
+  customerAddress?: string;
   salesAgentId: string;
   paymentMode: InvoicePaymentModeKey;
   items: InvoiceLineItem[];
@@ -132,6 +134,7 @@ export interface ThermalReceiptData {
   warehouseLabel: string;
   customerName: string;
   customerPhone: string;
+  customerAddress: string;
   paymentModeLabel: string;
   salesChannelLabel: string;
   notes: string;
@@ -141,6 +144,14 @@ export interface ThermalReceiptData {
   discountText: string;
   taxText: string;
   grandTotalText: string;
+}
+
+export interface UnitCostValidationResult {
+  ok: boolean;
+  unitCost: number;
+  totalCostForQty: number;
+  totalSaleForQty: number;
+  error?: string;
 }
 
 function readStorageValue(key: string): string {
@@ -178,10 +189,6 @@ function normalizeAsciiDigits(rawValue: unknown): string {
     .replace(/\D/g, "");
 }
 
-/**
- * Formats mobile numbers in `0305-4074374` style.
- * Keeps input empty until digits are typed, adds `-` only after the first 4 digits.
- */
 export function formatPakistaniMobileInput(rawValue: unknown): string {
   const digits = normalizeAsciiDigits(rawValue).slice(0, 11);
   if (!digits) return "";
@@ -189,99 +196,164 @@ export function formatPakistaniMobileInput(rawValue: unknown): string {
   return `${digits.slice(0, 4)}-${digits.slice(4)}`;
 }
 
-/**
- * Looks up the most recent phone number for an existing customer from invoice history.
- * Returns "" for new or unknown customers.
- */
-export function findCustomerPhoneFromHistory(params: {
-  invoices: SavedInvoiceRecord[] | undefined | null;
-  customerName: string;
-}): string {
-  const normalizedName = String(params.customerName ?? "")
+function normalizeCustomerKey(value: unknown): string {
+  return String(value ?? "")
     .trim()
     .toLowerCase()
     .replace(/\s+/g, " ");
+}
 
-  if (!normalizedName) return "";
+function extractCustomerAddressFromInvoice(inv: SavedInvoiceRecord): string {
+  const rawInv = inv as SavedInvoiceRecord & Record<string, unknown>;
+  const candidates = [
+    rawInv.customerAddress,
+    rawInv.shopAddress,
+    rawInv.address,
+    rawInv.location,
+  ];
+  for (const cand of candidates) {
+    const cleaned = String(cand ?? "").trim();
+    if (cleaned) return cleaned;
+  }
+  return "";
+}
+
+export function findCustomerDetailsFromHistory(params: {
+  invoices: SavedInvoiceRecord[] | undefined | null;
+  customerName: string;
+}): {
+  phone: string;
+  address: string;
+} {
+  const normalizedName = normalizeCustomerKey(params.customerName);
+  if (!normalizedName) return { phone: "", address: "" };
 
   const history = Array.isArray(params.invoices) ? params.invoices : [];
-  let matchedPhone = "";
-  let latestTime = -Infinity;
+  let exactPhone = "";
+  let exactAddress = "";
+  let exactPhoneTime = -Infinity;
+  let exactAddressTime = -Infinity;
+
+  let partialPhone = "";
+  let partialAddress = "";
+  let partialPhoneTime = -Infinity;
+  let partialAddressTime = -Infinity;
 
   for (const inv of history) {
     if (!inv) continue;
-    const invCustomer = String(inv.customerName ?? "")
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, " ");
+    const invCustomer = normalizeCustomerKey(inv.customerName);
+    if (!invCustomer) continue;
 
-    if (invCustomer !== normalizedName) continue;
+    const isExact = invCustomer === normalizedName;
+    const isPrefix =
+      normalizedName.length >= 2 && invCustomer.startsWith(normalizedName);
 
-    const candidatePhone = formatPakistaniMobileInput(inv.customerPhone);
-    if (!candidatePhone) continue;
+    if (!isExact && !isPrefix) continue;
 
     const invTime = inv.dateIso ? new Date(inv.dateIso).getTime() : 0;
     const effectiveTime = Number.isNaN(invTime) ? 0 : invTime;
 
-    if (effectiveTime >= latestTime) {
-      latestTime = effectiveTime;
-      matchedPhone = candidatePhone;
+    const candidatePhone = formatPakistaniMobileInput(inv.customerPhone);
+    const candidateAddress = extractCustomerAddressFromInvoice(inv);
+
+    if (isExact) {
+      if (candidatePhone && effectiveTime >= exactPhoneTime) {
+        exactPhoneTime = effectiveTime;
+        exactPhone = candidatePhone;
+      }
+      if (candidateAddress && effectiveTime >= exactAddressTime) {
+        exactAddressTime = effectiveTime;
+        exactAddress = candidateAddress;
+      }
+    } else if (isPrefix) {
+      if (candidatePhone && effectiveTime >= partialPhoneTime) {
+        partialPhoneTime = effectiveTime;
+        partialPhone = candidatePhone;
+      }
+      if (candidateAddress && effectiveTime >= partialAddressTime) {
+        partialAddressTime = effectiveTime;
+        partialAddress = candidateAddress;
+      }
     }
   }
 
-  return matchedPhone;
+  return {
+    phone: exactPhone || partialPhone,
+    address: exactAddress || partialAddress,
+  };
 }
 
-/**
- * Handles customer name changes: auto-populates phone if the customer exists in
- * invoice history, or clears phone if the typed customer is new/blank.
- */
+export function findCustomerPhoneFromHistory(params: {
+  invoices: SavedInvoiceRecord[] | undefined | null;
+  customerName: string;
+}): string {
+  return findCustomerDetailsFromHistory(params).phone;
+}
+
 export function handleCustomerNameChangeWithHistory(params: {
   nextCustomerName: string;
   currentCustomerPhone: string;
+  currentCustomerAddress?: string;
   invoices: SavedInvoiceRecord[] | undefined | null;
 }): {
   customerName: string;
   customerPhone: string;
+  customerAddress: string;
   matchedExistingCustomer: boolean;
 } {
   const nextCustomerName = String(params.nextCustomerName ?? "");
-  const historicalPhone = findCustomerPhoneFromHistory({
+  const historical = findCustomerDetailsFromHistory({
     invoices: params.invoices,
     customerName: nextCustomerName,
   });
 
-  if (historicalPhone) {
+  if (historical.phone || historical.address) {
     return {
       customerName: nextCustomerName,
-      customerPhone: historicalPhone,
+      customerPhone:
+        historical.phone || formatPakistaniMobileInput(params.currentCustomerPhone),
+      customerAddress:
+        historical.address || String(params.currentCustomerAddress ?? ""),
       matchedExistingCustomer: true,
     };
   }
 
-  const previousHistoricalPhone = findCustomerPhoneFromHistory({
+  const previousHistorical = findCustomerDetailsFromHistory({
     invoices: params.invoices,
     customerName: nextCustomerName.slice(0, -1),
   });
 
   const shouldClearPhone =
     !nextCustomerName.trim() ||
-    (previousHistoricalPhone &&
+    (Boolean(previousHistorical.phone) &&
       formatPakistaniMobileInput(params.currentCustomerPhone) ===
-        previousHistoricalPhone);
+        previousHistorical.phone);
+
+  const shouldClearAddress =
+    !nextCustomerName.trim() ||
+    (Boolean(previousHistorical.address) &&
+      String(params.currentCustomerAddress ?? "").trim() ===
+        previousHistorical.address);
 
   return {
     customerName: nextCustomerName,
     customerPhone: shouldClearPhone
       ? ""
       : formatPakistaniMobileInput(params.currentCustomerPhone),
+    customerAddress: shouldClearAddress
+      ? ""
+      : String(params.currentCustomerAddress ?? ""),
     matchedExistingCustomer: false,
   };
 }
 
 export function isValidPackUnitMode(mode: unknown): mode is SellingUnitMode {
   return (
-    mode === "box" || mode === "jar" || mode === "sack" || mode === "pcs"
+    mode === "box" ||
+    mode === "jar" ||
+    mode === "sack" ||
+    mode === "dozen" ||
+    mode === "pcs"
   );
 }
 
@@ -337,6 +409,7 @@ export function createInitialNewInvoiceState(params: {
     salesAgentId: resolvePreferredSalesAgentId(params.settings),
     customerName: "",
     customerPhone: "",
+    customerAddress: "",
     notes: "",
     lines: [] as InvoiceLineItem[],
     itemDraft: createBlankItemDraftState(),
@@ -438,6 +511,22 @@ function getPackMultiplierFromBreakdown(
     return 1;
   }
 
+  if (mode === "dozen") {
+    if (
+      (subLabel.includes("dozen") || subLabel.includes("dzn")) &&
+      subMult > 1
+    ) {
+      return subMult;
+    }
+    if (
+      (masterLabel.includes("dozen") || masterLabel.includes("dzn")) &&
+      masterMult > 1
+    ) {
+      return masterMult;
+    }
+    return 12;
+  }
+
   return 1;
 }
 
@@ -457,10 +546,164 @@ export function getDefaultSellingMode(
   return "pcs";
 }
 
-/**
- * Starts fresh business invoice numbering at `01` (`00001`),
- * and automatically increments from existing saved invoices if present.
- */
+export function resolveItemUnitCostForMode(
+  item: InventoryItemRecord | null,
+  sellingMode: SellingUnitMode
+): number {
+  if (!item) return 0;
+
+  const rawItem = item as InventoryItemRecord & Record<string, unknown>;
+  const breakdown = getItemUnitBreakdown(item, 0);
+
+  const subUnitCost = Number(
+    rawItem.subUnitCost ??
+      rawItem.subUnitPurchasePrice ??
+      rawItem.packCost ??
+      0
+  );
+  const basePurchaseCost = Number(
+    rawItem.purchasePrice ??
+      rawItem.costPrice ??
+      rawItem.unitCost ??
+      0
+  );
+  const explicitPcCost = Number(
+    rawItem.pcCost ??
+      rawItem.pieceCost ??
+      rawItem.perPieceCost ??
+      0
+  );
+
+  const pcsPerSubUnit =
+    breakdown.innerPcsPerSubUnit > 1
+      ? breakdown.innerPcsPerSubUnit
+      : Number(rawItem.pcsPerSubUnit ?? rawItem.innerPcs ?? 1) > 1
+        ? Number(rawItem.pcsPerSubUnit ?? rawItem.innerPcs ?? 1)
+        : 1;
+
+  const normalizedMode = normalizePackUnitMode(sellingMode, "pcs");
+
+  if (normalizedMode === "pcs") {
+    if (subUnitCost > 0) {
+      return roundMoney(subUnitCost / pcsPerSubUnit);
+    }
+    if (explicitPcCost > 0) {
+      return roundMoney(explicitPcCost);
+    }
+    if (basePurchaseCost > 0) {
+      return roundMoney(
+        pcsPerSubUnit > 1
+          ? basePurchaseCost / pcsPerSubUnit
+          : basePurchaseCost
+      );
+    }
+    return 0;
+  }
+
+  if (subUnitCost > 0) {
+    return roundMoney(subUnitCost);
+  }
+  if (basePurchaseCost > 0) {
+    return roundMoney(basePurchaseCost);
+  }
+  if (explicitPcCost > 0) {
+    const mult = getPackMultiplierFromBreakdown(item, normalizedMode);
+    return roundMoney(explicitPcCost * mult);
+  }
+
+  return 0;
+}
+
+export function validateSaleRateAgainstCost(params: {
+  item: InventoryItemRecord | null;
+  sellingMode: SellingUnitMode;
+  qty: number;
+  saleRate: number;
+  discountPercent?: number;
+  currencySymbol?: string;
+}): UnitCostValidationResult {
+  const {
+    item,
+    sellingMode,
+    qty,
+    saleRate,
+    discountPercent = 0,
+    currencySymbol = "Rs.",
+  } = params;
+
+  const safeQty = normalizePositiveQty(qty, 1);
+  const safeRate = normalizeNonNegativeRate(saleRate);
+  const safeDisc = normalizeDiscountPercent(discountPercent);
+  const normalizedMode = normalizePackUnitMode(sellingMode, "pcs");
+  const modeLabel =
+    PACK_UNIT_DEFINITIONS.find((d) => d.mode === normalizedMode)?.label ||
+    "Pcs";
+
+  if (!item) {
+    return {
+      ok: true,
+      unitCost: 0,
+      totalCostForQty: 0,
+      totalSaleForQty: roundMoney(safeQty * safeRate),
+    };
+  }
+
+  const unitCost = resolveItemUnitCostForMode(item, normalizedMode);
+  const totalCostForQty = roundMoney(unitCost * safeQty);
+  const grossSaleForQty = roundMoney(safeRate * safeQty);
+  const netSaleForQty = roundMoney(
+    grossSaleForQty - (grossSaleForQty * safeDisc) / 100
+  );
+
+  if (unitCost <= 0) {
+    return {
+      ok: true,
+      unitCost: 0,
+      totalCostForQty: 0,
+      totalSaleForQty: netSaleForQty,
+    };
+  }
+
+  if (normalizedMode === "pcs") {
+    if (safeRate <= unitCost + 1e-6 || netSaleForQty <= totalCostForQty + 1e-6) {
+      return {
+        ok: false,
+        unitCost,
+        totalCostForQty,
+        totalSaleForQty: netSaleForQty,
+        error: `Sale rate cannot be less than or equal to cost! Per-Pc Cost: ${currencySymbol} ${formatCleanNumber(
+          unitCost
+        )} | Cost for ${formatCleanNumber(
+          safeQty
+        )} Pcs: ${currencySymbol} ${formatCleanNumber(
+          totalCostForQty
+        )} (Your Total: ${currencySymbol} ${formatCleanNumber(netSaleForQty)}).`,
+      };
+    }
+  } else {
+    if (safeRate <= unitCost + 1e-6 || netSaleForQty <= totalCostForQty + 1e-6) {
+      return {
+        ok: false,
+        unitCost,
+        totalCostForQty,
+        totalSaleForQty: netSaleForQty,
+        error: `${modeLabel} sale rate (${currencySymbol} ${formatCleanNumber(
+          safeRate
+        )}) cannot be less than or equal to ${modeLabel} cost price (${currencySymbol} ${formatCleanNumber(
+          unitCost
+        )}).`,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    unitCost,
+    totalCostForQty,
+    totalSaleForQty: netSaleForQty,
+  };
+}
+
 export function formatInvoiceNumber(
   settings: ErpSettingsState,
   _warehouseId?: string,
@@ -735,12 +978,14 @@ export function resetItemEntryAfterAdd(params: {
 }): {
   lines: InvoiceLineItem[];
   draft: ItemEntryDraftState;
+  shouldOpenDropdown: boolean;
 } {
   const nextLines = upsertInvoiceLineItem(params);
 
   return {
     lines: nextLines,
     draft: createBlankItemDraftState(),
+    shouldOpenDropdown: false,
   };
 }
 
@@ -799,7 +1044,7 @@ export function getCustomerItemHistoryLastTwoMonths(params: {
     limit = 25,
   } = params;
 
-  const trimmedCustomer = customerName.trim().toLowerCase();
+  const trimmedCustomer = normalizeCustomerKey(customerName);
   if (!trimmedCustomer || !item) return [];
 
   const cutoffMs = Date.now() - Math.max(1, daysWindow) * 24 * 60 * 60 * 1000;
@@ -809,7 +1054,7 @@ export function getCustomerItemHistoryLastTwoMonths(params: {
   const matches: CustomerItemHistoryEntry[] = [];
 
   for (const inv of Array.isArray(invoices) ? invoices : []) {
-    const invCustomer = (inv.customerName || "").trim().toLowerCase();
+    const invCustomer = normalizeCustomerKey(inv.customerName);
     if (!invCustomer || invCustomer !== trimmedCustomer) continue;
 
     const invTime = inv.dateIso ? new Date(inv.dateIso).getTime() : NaN;
@@ -850,6 +1095,7 @@ export function validateAndBuildInvoice(params: {
   warehouseId: string;
   customerName: string;
   customerPhone: string;
+  customerAddress?: string;
   salesAgentId: string;
   paymentMode: InvoicePaymentModeKey;
   lines: InvoiceLineItem[];
@@ -868,6 +1114,7 @@ export function validateAndBuildInvoice(params: {
     warehouseId,
     customerName,
     customerPhone,
+    customerAddress = "",
     salesAgentId,
     paymentMode,
     lines,
@@ -895,10 +1142,26 @@ export function validateAndBuildInvoice(params: {
     catalogItems && catalogItems.length > 0
       ? catalogItems
       : getItemsFromSettings(settings);
+  const currencySymbol = settings.billing?.currencySymbol || "Rs.";
 
-  if (!allowNegativeStock) {
-    for (const line of lines) {
-      const catItem = sourceCatalog.find((c) => c.id === line.itemId);
+  for (const line of lines) {
+    const catItem = sourceCatalog.find((c) => c.id === line.itemId) || null;
+    const costCheck = validateSaleRateAgainstCost({
+      item: catItem,
+      sellingMode: line.sellingMode,
+      qty: line.qty,
+      saleRate: line.unitPrice,
+      discountPercent: line.discountPercent,
+      currencySymbol,
+    });
+    if (!costCheck.ok) {
+      return {
+        ok: false,
+        error: `${line.name}: ${costCheck.error}`,
+      };
+    }
+
+    if (!allowNegativeStock) {
       const currentWhStock = catItem
         ? getItemTotalStock(catItem, warehouseId)
         : Number(line.availableStock || 0);
@@ -992,6 +1255,7 @@ export function validateAndBuildInvoice(params: {
     warehouseId,
     customerName: customerName.trim() || "Walk-in Customer",
     customerPhone: formatPakistaniMobileInput(customerPhone),
+    customerAddress: String(customerAddress ?? "").trim(),
     salesAgentId: validChannel,
     paymentMode,
     items: lines.map((l) => ({
@@ -1105,6 +1369,7 @@ export function buildThermalReceiptData(params: {
     warehouseLabel: resolvedWarehouse,
     customerName: invoice.customerName || "Walk-in Customer",
     customerPhone: formatPakistaniMobileInput(invoice.customerPhone),
+    customerAddress: extractCustomerAddressFromInvoice(invoice),
     paymentModeLabel: resolvedPayment,
     salesChannelLabel: resolvedChannel,
     notes: invoice.notes || "",
@@ -1152,6 +1417,15 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
     })
     .join("");
 
+  const addressRow = receipt.customerAddress
+    ? `
+      <div class="meta-row">
+        <span class="label">Address</span>
+        <span class="val bold">${escapeReceiptHtml(receipt.customerAddress)}</span>
+      </div>
+    `
+    : "";
+
   const customerBlock = `
     <div class="party-section">
       <div class="party-heading">BILL TO / ACCOUNT</div>
@@ -1163,6 +1437,7 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
         <span class="label">Phone</span>
         <span class="val bold">${escapeReceiptHtml(receipt.customerPhone || "—")}</span>
       </div>
+      ${addressRow}
       <div class="meta-row">
         <span class="label">Payment</span>
         <span class="val bold">${escapeReceiptHtml(receipt.paymentModeLabel)}</span>
@@ -1190,6 +1465,10 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
       }
       * {
         box-sizing: border-box;
+        color: #000000 !important;
+        background: #ffffff !important;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
       }
       html,
       body {
@@ -1206,32 +1485,21 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
       }
       .invoice-frame {
         width: 100%;
-        border: 1.5px solid #000000;
-        padding: 2mm;
+        border: 2px solid #000000;
+        padding: 2.2mm;
         background: #ffffff;
         color: #000000;
       }
       .header {
         text-align: center;
-        border-bottom: 1.5px solid #000000;
-        padding-bottom: 3.5px;
-        margin-bottom: 3.5px;
+        border-bottom: 2px double #000000;
+        padding-bottom: 4px;
+        margin-bottom: 4px;
       }
       .brand {
-        font-size: 12px;
+        font-size: 12.6px;
         font-weight: 700;
-        letter-spacing: 0.6px;
-        text-transform: uppercase;
-        color: #000000;
-      }
-      .doc-tag {
-        display: inline-block;
-        margin-top: 2px;
-        padding: 1px 7px;
-        border: 1.2px solid #000000;
-        font-size: 7px;
-        font-weight: 700;
-        letter-spacing: 0.7px;
+        letter-spacing: 0.9px;
         text-transform: uppercase;
         color: #000000;
       }
@@ -1240,22 +1508,25 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
         justify-content: space-between;
         align-items: center;
         gap: 4px;
-        margin-top: 3.5px;
-        padding-top: 2.5px;
+        margin-top: 4px;
+        padding: 2.5px 3px;
         border-top: 1px solid #000000;
-        font-size: 7.5px;
+        border-bottom: 1px solid #000000;
+        background: #ffffff;
+        font-size: 7.4px;
         font-weight: 700;
         color: #000000;
       }
       .party-section {
-        border-bottom: 1.5px solid #000000;
-        padding-bottom: 3px;
-        margin-bottom: 3.5px;
+        border: 1px solid #000000;
+        padding: 2.5px 3.5px;
+        margin-bottom: 4px;
+        background: #ffffff;
       }
       .party-heading {
-        font-size: 7px;
+        font-size: 6.8px;
         font-weight: 700;
-        letter-spacing: 0.7px;
+        letter-spacing: 0.8px;
         text-transform: uppercase;
         padding-bottom: 1.5px;
         margin-bottom: 2px;
@@ -1289,15 +1560,17 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
         width: 100%;
         border-collapse: collapse;
         table-layout: fixed;
-        border: 1.2px solid #000000;
+        border: 1.5px solid #000000;
+        background: #ffffff;
       }
       th,
       td {
-        padding: 2px 0.5px;
+        padding: 2.2px 0.8px;
         text-align: center;
         vertical-align: middle;
         border-right: 1px solid #000000;
         color: #000000;
+        background: #ffffff;
       }
       th:last-child,
       td:last-child {
@@ -1305,31 +1578,33 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
       }
       thead tr {
         border-bottom: 1.5px solid #000000;
-        height: 16px;
+        background: #ffffff;
+        height: 17px;
       }
       tbody tr {
         border-bottom: 1px solid #000000;
-        height: 15px;
+        min-height: 16px;
+        background: #ffffff;
       }
       tbody tr:last-child {
         border-bottom: 0;
       }
       th.col-sr,
       td.col-sr {
-        width: 8%;
+        width: 7%;
         text-align: center;
         white-space: nowrap;
         font-variant-numeric: tabular-nums;
       }
       th.col-eng,
       td.col-eng {
-        width: 23%;
+        width: 26%;
         text-align: center;
         word-break: break-word;
       }
       th.col-urdu,
       td.col-urdu {
-        width: 21%;
+        width: 19%;
         text-align: center;
         word-break: break-word;
       }
@@ -1341,9 +1616,9 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
         font-variant-numeric: tabular-nums;
       }
       th {
-        font-size: 7px;
+        font-size: 6.7px;
         font-weight: 700;
-        letter-spacing: 0.2px;
+        letter-spacing: 0.25px;
         text-transform: uppercase;
         line-height: 1.15;
         color: #000000;
@@ -1355,15 +1630,17 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
         color: #000000;
       }
       .meta {
-        font-size: 6.8px;
+        font-size: 6.7px;
         font-weight: 700;
         text-align: center;
         line-height: 1.15;
         color: #000000;
       }
       .summary-section {
-        margin-top: 3.5px;
-        padding-top: 2px;
+        margin-top: 4px;
+        padding: 2.5px 3px;
+        border: 1px solid #000000;
+        background: #ffffff;
         font-size: 8px;
         font-weight: 700;
         color: #000000;
@@ -1373,7 +1650,7 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
         justify-content: space-between;
         align-items: center;
         gap: 6px;
-        padding: 1px 1px;
+        padding: 1.2px 1px;
         color: #000000;
       }
       .grand-total {
@@ -1382,12 +1659,12 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
         align-items: center;
         gap: 6px;
         margin-top: 3px;
-        padding: 3.5px 2px;
+        padding: 3.5px 3px;
         border-top: 1.5px solid #000000;
-        border-bottom: 1.5px solid #000000;
-        background: transparent;
+        border-bottom: 2px solid #000000;
+        background: #ffffff;
         color: #000000;
-        font-size: 9.8px;
+        font-size: 10px;
         font-weight: 700;
       }
       .notes {
@@ -1404,8 +1681,10 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
         color: #000000;
       }
       .footer {
-        margin-top: 4px;
-        padding-top: 3px;
+        margin-top: 4.5px;
+        padding-top: 3.5px;
+        border-top: 1px solid #000000;
+        background: #ffffff;
         text-align: center;
         font-size: 7.8px;
         font-weight: 700;
@@ -1414,7 +1693,7 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
       .urdu-footer {
         margin-top: 2.5px;
         font-family: "Jameel Noori Nastaleeq", "Noto Nastaliq Urdu", Tahoma, Arial, sans-serif;
-        font-size: 10px;
+        font-size: 10.2px;
         font-weight: 700;
         line-height: 1.6;
         color: #000000;
@@ -1426,7 +1705,6 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
     <div class="invoice-frame">
       <div class="header">
         <div class="brand">${escapeReceiptHtml(receipt.businessTitle)}</div>
-        <div class="doc-tag">TAX INVOICE / RECEIPT</div>
         <div class="inv-strip">
           <span class="bold">INV #: ${escapeReceiptHtml(receipt.invoiceNumber)}</span>
           <span class="bold">${escapeReceiptHtml(receipt.printedAtLabel)}</span>
@@ -1438,12 +1716,12 @@ export function build80mmReceiptHtml(receipt: ThermalReceiptData): string {
       <table>
         <thead>
           <tr>
-            <th class="col-sr">Sr</th>
-            <th class="col-eng">Item</th>
-            <th class="col-urdu">Urdu</th>
-            <th class="col-num">Qty</th>
-            <th class="col-num">Price</th>
-            <th class="col-num">Sub Total</th>
+            <th class="col-sr">#</th>
+            <th class="col-eng">DESCRIPTION</th>
+            <th class="col-urdu">اردو</th>
+            <th class="col-num">QTY</th>
+            <th class="col-num">RATE</th>
+            <th class="col-num">AMOUNT</th>
           </tr>
         </thead>
         <tbody>
