@@ -171,6 +171,114 @@ function roundQty(value: number): number {
   return Math.round(value * 10000) / 10000;
 }
 
+function normalizeAsciiDigits(rawValue: unknown): string {
+  return String(rawValue ?? "")
+    .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0))
+    .replace(/\D/g, "");
+}
+
+/**
+ * Formats mobile numbers in `0305-4074374` style.
+ * Keeps input empty until digits are typed, adds `-` only after the first 4 digits.
+ */
+export function formatPakistaniMobileInput(rawValue: unknown): string {
+  const digits = normalizeAsciiDigits(rawValue).slice(0, 11);
+  if (!digits) return "";
+  if (digits.length <= 4) return digits;
+  return `${digits.slice(0, 4)}-${digits.slice(4)}`;
+}
+
+/**
+ * Looks up the most recent phone number for an existing customer from invoice history.
+ * Returns "" for new or unknown customers.
+ */
+export function findCustomerPhoneFromHistory(params: {
+  invoices: SavedInvoiceRecord[] | undefined | null;
+  customerName: string;
+}): string {
+  const normalizedName = String(params.customerName ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+
+  if (!normalizedName) return "";
+
+  const history = Array.isArray(params.invoices) ? params.invoices : [];
+  let matchedPhone = "";
+  let latestTime = -Infinity;
+
+  for (const inv of history) {
+    if (!inv) continue;
+    const invCustomer = String(inv.customerName ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, " ");
+
+    if (invCustomer !== normalizedName) continue;
+
+    const candidatePhone = formatPakistaniMobileInput(inv.customerPhone);
+    if (!candidatePhone) continue;
+
+    const invTime = inv.dateIso ? new Date(inv.dateIso).getTime() : 0;
+    const effectiveTime = Number.isNaN(invTime) ? 0 : invTime;
+
+    if (effectiveTime >= latestTime) {
+      latestTime = effectiveTime;
+      matchedPhone = candidatePhone;
+    }
+  }
+
+  return matchedPhone;
+}
+
+/**
+ * Handles customer name changes: auto-populates phone if the customer exists in
+ * invoice history, or clears phone if the typed customer is new/blank.
+ */
+export function handleCustomerNameChangeWithHistory(params: {
+  nextCustomerName: string;
+  currentCustomerPhone: string;
+  invoices: SavedInvoiceRecord[] | undefined | null;
+}): {
+  customerName: string;
+  customerPhone: string;
+  matchedExistingCustomer: boolean;
+} {
+  const nextCustomerName = String(params.nextCustomerName ?? "");
+  const historicalPhone = findCustomerPhoneFromHistory({
+    invoices: params.invoices,
+    customerName: nextCustomerName,
+  });
+
+  if (historicalPhone) {
+    return {
+      customerName: nextCustomerName,
+      customerPhone: historicalPhone,
+      matchedExistingCustomer: true,
+    };
+  }
+
+  const previousHistoricalPhone = findCustomerPhoneFromHistory({
+    invoices: params.invoices,
+    customerName: nextCustomerName.slice(0, -1),
+  });
+
+  const shouldClearPhone =
+    !nextCustomerName.trim() ||
+    (previousHistoricalPhone &&
+      formatPakistaniMobileInput(params.currentCustomerPhone) ===
+        previousHistoricalPhone);
+
+  return {
+    customerName: nextCustomerName,
+    customerPhone: shouldClearPhone
+      ? ""
+      : formatPakistaniMobileInput(params.currentCustomerPhone),
+    matchedExistingCustomer: false,
+  };
+}
+
 export function isValidPackUnitMode(mode: unknown): mode is SellingUnitMode {
   return (
     mode === "box" || mode === "jar" || mode === "sack" || mode === "pcs"
@@ -349,15 +457,41 @@ export function getDefaultSellingMode(
   return "pcs";
 }
 
+/**
+ * Starts fresh business invoice numbering at `01` (`00001`),
+ * and automatically increments from existing saved invoices if present.
+ */
 export function formatInvoiceNumber(
   settings: ErpSettingsState,
-  warehouseId?: string
+  _warehouseId?: string,
+  existingInvoices?: SavedInvoiceRecord[] | null
 ): string {
-  const whList = Array.isArray(settings.warehouses) ? settings.warehouses : [];
-  const matchedWh = whList.find((w) => w.id === warehouseId);
-  const prefix = matchedWh?.invoicePrefix?.trim() || "INV";
-  const seq = Number(settings.billing?.nextInvoiceSequence || 1);
-  return `${prefix}-${String(seq).padStart(5, "0")}`;
+  const list = Array.isArray(existingInvoices) ? existingInvoices : null;
+
+  if (list !== null) {
+    if (list.length === 0) {
+      return "01";
+    }
+    let maxSeq = 0;
+    for (const inv of list) {
+      const digits = String(inv?.invoiceNumber ?? "").replace(/\D/g, "");
+      const num = digits ? Number(digits) : 0;
+      if (Number.isFinite(num) && num > maxSeq) {
+        maxSeq = Math.floor(num);
+      }
+    }
+    const nextSeq = maxSeq + 1;
+    return nextSeq < 10 ? `0${nextSeq}` : String(nextSeq);
+  }
+
+  const rawSeq = Number(settings?.billing?.nextInvoiceSequence ?? 1);
+  const isLegacyDemoDefault = rawSeq >= 1000;
+  const seq =
+    !Number.isFinite(rawSeq) || rawSeq <= 0 || isLegacyDemoDefault
+      ? 1
+      : Math.floor(rawSeq);
+
+  return seq < 10 ? `0${seq}` : String(seq);
 }
 
 export function formatHistoryDate(dateIso?: string): string {
@@ -721,6 +855,7 @@ export function validateAndBuildInvoice(params: {
   lines: InvoiceLineItem[];
   notes: string;
   catalogItems?: InventoryItemRecord[];
+  existingInvoices?: SavedInvoiceRecord[] | null;
 }): {
   ok: boolean;
   error?: string;
@@ -738,6 +873,7 @@ export function validateAndBuildInvoice(params: {
     lines,
     notes,
     catalogItems,
+    existingInvoices,
   } = params;
 
   if (!lines || lines.length === 0) {
@@ -782,7 +918,11 @@ export function validateAndBuildInvoice(params: {
 
   const nowIso = new Date().toISOString();
   const totals = calculateInvoiceTotals(lines, settings);
-  const invoiceNumber = formatInvoiceNumber(settings, warehouseId);
+  const invoiceNumber = formatInvoiceNumber(
+    settings,
+    warehouseId,
+    existingInvoices
+  );
   const warehouseLabel =
     (settings.warehouses || []).find((w) => w.id === warehouseId)?.name ||
     warehouseId ||
@@ -851,7 +991,7 @@ export function validateAndBuildInvoice(params: {
     dateIso: nowIso,
     warehouseId,
     customerName: customerName.trim() || "Walk-in Customer",
-    customerPhone: customerPhone.trim(),
+    customerPhone: formatPakistaniMobileInput(customerPhone),
     salesAgentId: validChannel,
     paymentMode,
     items: lines.map((l) => ({
@@ -964,7 +1104,7 @@ export function buildThermalReceiptData(params: {
     printedAtLabel: formatReceiptTimestamp(invoice.dateIso),
     warehouseLabel: resolvedWarehouse,
     customerName: invoice.customerName || "Walk-in Customer",
-    customerPhone: invoice.customerPhone || "",
+    customerPhone: formatPakistaniMobileInput(invoice.customerPhone),
     paymentModeLabel: resolvedPayment,
     salesChannelLabel: resolvedChannel,
     notes: invoice.notes || "",

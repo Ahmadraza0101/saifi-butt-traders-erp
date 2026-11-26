@@ -45,9 +45,11 @@ import {
   findExactCatalogMatch,
   formatHistoryDate,
   formatInvoiceNumber,
+  formatPakistaniMobileInput,
   getAvailablePaymentModes,
   getCustomerItemHistoryLastTwoMonths,
   getDefaultSellingMode,
+  handleCustomerNameChangeWithHistory,
   InvoiceLineItem,
   normalizeDiscountPercent,
   normalizeNonNegativeRate,
@@ -357,6 +359,20 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   const handleSalesAgentChange = (nextAgentId: string) => {
     setSalesAgentId(nextAgentId);
     persistPreferredSalesAgentId(nextAgentId);
+  };
+
+  const handleCustomerNameInput = (nextName: string) => {
+    const resolved = handleCustomerNameChangeWithHistory({
+      nextCustomerName: nextName,
+      currentCustomerPhone: customerPhone,
+      invoices: invoicesHistory,
+    });
+    setCustomerName(resolved.customerName);
+    setCustomerPhone(resolved.customerPhone);
+  };
+
+  const handleCustomerPhoneInput = (rawValue: string) => {
+    setCustomerPhone(formatPakistaniMobileInput(rawValue));
   };
 
   const handleSelectCatalogItem = (item: InventoryItemRecord) => {
@@ -795,7 +811,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                 type="text"
                 placeholder="Walk-in / Customer"
                 value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
+                onChange={(e) => handleCustomerNameInput(e.target.value)}
                 disabled={locked}
                 style={getFieldSurfaceStyle()}
                 className={TEXT_INPUT_CLASS}
@@ -811,9 +827,10 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               </span>
               <input
                 type="text"
-                placeholder="0300-0000000"
+                inputMode="tel"
+                placeholder=""
                 value={customerPhone}
-                onChange={(e) => setCustomerPhone(e.target.value)}
+                onChange={(e) => handleCustomerPhoneInput(e.target.value)}
                 disabled={locked}
                 style={getFieldSurfaceStyle()}
                 className={`${TEXT_INPUT_CLASS} font-mono`}
