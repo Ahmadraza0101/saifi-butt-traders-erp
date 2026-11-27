@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   BarChart3,
   BookUser,
@@ -76,37 +76,49 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 }) => {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
 
-  const validWarehouses = Array.isArray(warehouses)
-    ? warehouses.filter(
-        (w) =>
-          w &&
-          w.id !== "ALL_PAKISTAN" &&
-          (w.name ?? "").trim().toLowerCase() !== "all pakistan"
-      )
-    : [];
+  const warehouseOptions = useMemo(() => {
+    const validWarehouses = Array.isArray(warehouses)
+      ? warehouses.filter(
+          (w) =>
+            w &&
+            w.id !== "ALL_PAKISTAN" &&
+            (w.name ?? "").trim().toLowerCase() !== "all pakistan"
+        )
+      : [];
 
-  const warehouseOptions =
-    validWarehouses.length > 0
+    return validWarehouses.length > 0
       ? validWarehouses.map((wh) => ({
           value: wh.id,
           label: getWarehouseDisplayLabel(wh, companyName),
         }))
       : [{ value: "default-wh", label: companyName }];
+  }, [warehouses, companyName]);
 
-  const savedWarehouse =
-    typeof window !== "undefined"
-      ? window.localStorage.getItem(WAREHOUSE_PERSIST_KEY)
-      : null;
+  const preferredWarehouseId = useMemo(() => {
+    const savedWarehouse =
+      typeof window !== "undefined"
+        ? window.localStorage.getItem(WAREHOUSE_PERSIST_KEY)
+        : null;
 
-  const preferredWarehouseId =
-    selectedWarehouseId &&
-    warehouseOptions.some((o) => o.value === selectedWarehouseId)
-      ? selectedWarehouseId
-      : savedWarehouse && warehouseOptions.some((o) => o.value === savedWarehouse)
-        ? savedWarehouse
-        : warehouseOptions[0]?.value ?? "";
+    if (
+      selectedWarehouseId &&
+      warehouseOptions.some((o) => o.value === selectedWarehouseId)
+    ) {
+      return selectedWarehouseId;
+    }
+
+    if (
+      savedWarehouse &&
+      warehouseOptions.some((o) => o.value === savedWarehouse)
+    ) {
+      return savedWarehouse;
+    }
+
+    return warehouseOptions[0]?.value ?? "";
+  }, [selectedWarehouseId, warehouseOptions]);
 
   const handleWarehouseChange = (nextWarehouseId: string) => {
+    if (!nextWarehouseId) return;
     if (typeof window !== "undefined") {
       window.localStorage.setItem(WAREHOUSE_PERSIST_KEY, nextWarehouseId);
     }
@@ -135,17 +147,17 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
           color: "var(--sbt-navbar-text)",
           borderBottom: "1px solid var(--sbt-navbar-border)",
         }}
-        className="print:hidden sticky top-0 z-40 w-full overflow-hidden backdrop-blur-md"
+        className="print:hidden sticky top-0 z-50 w-full overflow-visible backdrop-blur-md"
       >
         <div
           style={{
             maxWidth: "var(--sbt-max-width)",
             minHeight: "60px",
           }}
-          className="mx-auto flex items-center justify-between gap-4 px-4 py-2.5"
+          className="mx-auto flex items-center justify-between gap-4 px-4 py-2.5 overflow-visible"
         >
           {/* Left + Middle (Business Name <-> Active Tab <-> Warehouse Dropdown) */}
-          <div className="flex flex-1 items-center justify-between gap-3 min-w-0">
+          <div className="flex flex-1 items-center justify-between gap-3 min-w-0 overflow-visible">
             <div className="flex items-center gap-3 min-w-0">
               <ActionButton
                 variant="secondary"
@@ -200,13 +212,13 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
             </div>
 
             {/* Warehouse Dropdown */}
-            <div className="hidden sm:block w-56 shrink-0">
+            <div className="relative z-50 hidden sm:block w-56 shrink-0 overflow-visible">
               <SelectInput
                 aria-label="Select Warehouse"
                 value={preferredWarehouseId}
                 onChange={(e) => handleWarehouseChange(e.target.value)}
                 options={warehouseOptions}
-                className="text-xs"
+                className="relative z-50 text-xs"
               />
             </div>
           </div>

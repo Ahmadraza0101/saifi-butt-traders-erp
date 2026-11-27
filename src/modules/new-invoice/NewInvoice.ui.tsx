@@ -5,7 +5,9 @@ import {
   AlertCircle,
   ArrowUpRight,
   BookOpen,
+  Check,
   CheckCircle2,
+  ChevronDown,
   FilePlus2,
   Hash,
   History,
@@ -33,7 +35,6 @@ import {
   blockNonPositiveNumericKeys,
   formatCleanNumber,
   getItemTotalStock,
-  getItemUnitBreakdown,
   getItemsFromSettings,
   InventoryAuditEntry,
   InventoryItemRecord,
@@ -42,6 +43,8 @@ import {
 import { loadPersistedInvoices } from "@/modules/invoice-history/InvoiceHistory.logic";
 import { ErpSettingsState, PaymentModeKey } from "@/types/erp.types";
 import {
+  buildItemInventoryPackProfile,
+  buildStockBreakdownSnapshot,
   buildThermalReceiptData,
   calculateCustomerAllTimeInvoiceStats,
   calculateInvoiceProfitSummary,
@@ -54,12 +57,13 @@ import {
   formatHistoryDate,
   formatInvoiceNumber,
   formatPakistaniMobileInput,
+  formatTwoDecimalNumber,
   getAvailablePaymentModes,
   getCustomerItemHistoryLastTwoMonths,
   getDefaultSellingMode,
   getNextDropdownHighlightIndex,
-  getSellingModeOptions,
   handleCustomerNameChangeWithHistory,
+  invalidateCustomerLedgerCache,
   InvoiceLineItem,
   normalizeNonNegativeRate,
   normalizePackUnitMode,
@@ -79,9 +83,13 @@ import {
   SavedInvoiceRecord,
   searchCustomerDirectory,
   SellingUnitMode,
+  syncHostPrintReceiptStage,
   syncLinesStockForWarehouse,
+  ThermalReceiptData,
   validateAndBuildInvoice,
   validateAndUpsertInvoiceLine,
+  validateLinesStockForWarehouse,
+  WarningPopupState,
 } from "./NewInvoice.logic";
 
 interface NewInvoiceUiProps {
@@ -92,17 +100,6 @@ interface NewInvoiceUiProps {
   onInventoryChange?: (nextItems: InventoryItemRecord[]) => void;
   onInvoiceCreated?: (invoice: SavedInvoiceRecord) => void;
   onAuditLogsChange?: (nextLogs: InventoryAuditEntry[]) => void;
-}
-
-interface WarningPopupState {
-  title: string;
-  message: string;
-  itemName?: string;
-  packLabel?: string;
-  unitCostText?: string;
-  totalCostText?: string;
-  enteredRateText?: string;
-  focusTarget?: "rate" | "qty" | "search";
 }
 
 const FIELD_CLASS =
@@ -129,6 +126,15 @@ function getFieldSurfaceStyle(): React.CSSProperties {
     backgroundColor: "#090f1d",
     color: "#f1f5f9",
     border: "1px solid rgba(148, 163, 184, 0.22)",
+    borderRadius: "8px",
+  };
+}
+
+function getDangerFieldSurfaceStyle(): React.CSSProperties {
+  return {
+    backgroundColor: "#160a10",
+    color: "#fecdd3",
+    border: "1px solid rgba(244, 63, 94, 0.75)",
     borderRadius: "8px",
   };
 }
@@ -173,6 +179,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     resolvePreferredWarehouseId({ settings, selectedWarehouseId })
   );
 
+  const [ledgerRefreshTick, setLedgerRefreshTick] = useState<number>(0);
+
   const [syncedInvoices, setSyncedInvoices] = useState<SavedInvoiceRecord[]>(
     () =>
       refreshInvoiceHistorySnapshot({
@@ -188,11 +196,18 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
   const [highlightedIndex, setHighlightedIndex] = useState<number>(-1);
 
+  const [isPackDropdownOpen, setIsPackDropdownOpen] = useState<boolean>(false);
+  const [packHighlightedIndex, setPackHighlightedIndex] = useState<number>(0);
+
   const itemPickerRef = useRef<HTMLDivElement | null>(null);
+  const packPickerRef = useRef<HTMLDivElement | null>(null);
   const customerPickerRef = useRef<HTMLDivElement | null>(null);
+  const customerNameInputRef = useRef<HTMLInputElement | null>(null);
   const itemSearchInputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const packOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const customerOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const packTriggerRef = useRef<HTMLButtonElement | null>(null);
   const qtyInputRef = useRef<HTMLInputElement | null>(null);
   const rateInputRef = useRef<HTMLInputElement | null>(null);
   const savingLockRef = useRef<boolean>(false);
@@ -203,6 +218,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   const [rateInput, setRateInput] = useState<string>("");
 
   const [customerName, setCustomerName] = useState<string>("");
+  const [lastCustomerNameForDiff, setLastCustomerNameForDiff] =
+    useState<string>("");
   const [customerPhone, setCustomerPhone] = useState<string>("");
   const [customerAddress, setCustomerAddress] = useState<string>("");
   const [isCustomerDropdownOpen, setIsCustomerDropdownOpen] =
@@ -225,6 +242,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   const [paymentMode, setPaymentMode] =
     useState<PaymentModeKey>(defaultPaymentMode);
   const [lines, setLines] = useState<InvoiceLineItem[]>([]);
+  const [lastPrintedInvoice, setLastPrintedInvoice] =
+    useState<SavedInvoiceRecord | null>(null);
   const [warningPopup, setWarningPopup] = useState<WarningPopupState | null>(
     null
   );
@@ -238,6 +257,35 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         : getItemsFromSettings(settings),
     [externalCatalog, settings]
   );
+
+  const catalogById = useMemo(() => {
+    const map = new Map<string, InventoryItemRecord>();
+    for (const item of catalog) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [catalog]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncExternalState = () => {
+      invalidateCustomerLedgerCache();
+      setSyncedInvoices((prev) =>
+        refreshInvoiceHistorySnapshot({
+          currentInvoices: externalInvoices ?? prev,
+          persistedInvoices: loadPersistedInvoices(),
+        })
+      );
+      setLedgerRefreshTick((t) => t + 1);
+    };
+
+    window.addEventListener("focus", syncExternalState);
+    window.addEventListener("storage", syncExternalState);
+    return () => {
+      window.removeEventListener("focus", syncExternalState);
+      window.removeEventListener("storage", syncExternalState);
+    };
+  }, [externalInvoices]);
 
   useEffect(() => {
     setSyncedInvoices((prev) =>
@@ -283,23 +331,61 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     return () => clearTimeout(timer);
   }, [statusBanner]);
 
+  const selectedItem = useMemo(
+    () => catalogById.get(selectedCatalogId) ?? null,
+    [catalogById, selectedCatalogId]
+  );
+
+  const itemPackProfile = useMemo(
+    () => buildItemInventoryPackProfile(selectedItem),
+    [selectedItem]
+  );
+
+  const sellingModeOptions = itemPackProfile.options;
+
+  useEffect(() => {
+    if (
+      sellingModeOptions.length > 0 &&
+      !sellingModeOptions.some((opt) => opt.mode === selectedSellingMode)
+    ) {
+      const fallbackMode =
+        sellingModeOptions.find((opt) => opt.mode === "pcs")?.mode ||
+        sellingModeOptions[0].mode;
+      setSelectedSellingMode(fallbackMode);
+    }
+  }, [sellingModeOptions, selectedSellingMode]);
+
   const focusField = useCallback(
-    (target?: "rate" | "qty" | "search") => {
+    (target?: "pack" | "rate" | "qty" | "search" | "customer") => {
       setTimeout(() => {
-        if (target === "rate") {
+        if (target === "pack") {
+          const activeIdx = Math.max(
+            0,
+            sellingModeOptions.findIndex((o) => o.mode === selectedSellingMode)
+          );
+          setPackHighlightedIndex(activeIdx);
+          setIsPackDropdownOpen(true);
+          packTriggerRef.current?.focus();
+        } else if (target === "rate") {
+          setIsPackDropdownOpen(false);
           const el = rateInputRef.current;
           el?.focus();
           el?.select();
         } else if (target === "qty") {
+          setIsPackDropdownOpen(false);
           const el = qtyInputRef.current;
           el?.focus();
           el?.select();
         } else if (target === "search") {
+          setIsPackDropdownOpen(false);
           itemSearchInputRef.current?.focus();
+        } else if (target === "customer") {
+          setIsPackDropdownOpen(false);
+          customerNameInputRef.current?.focus();
         }
       }, 15);
     },
-    []
+    [sellingModeOptions, selectedSellingMode]
   );
 
   const closeWarningPopup = useCallback(() => {
@@ -320,6 +406,32 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [warningPopup, closeWarningPopup]);
 
+  useEffect(() => {
+    if (!isPackDropdownOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        packPickerRef.current &&
+        !packPickerRef.current.contains(event.target as Node)
+      ) {
+        setIsPackDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, [isPackDropdownOpen]);
+
+  useEffect(() => {
+    if (
+      isPackDropdownOpen &&
+      packHighlightedIndex >= 0 &&
+      packOptionRefs.current[packHighlightedIndex]
+    ) {
+      packOptionRefs.current[packHighlightedIndex]?.scrollIntoView({
+        block: "nearest",
+      });
+    }
+  }, [isPackDropdownOpen, packHighlightedIndex]);
+
   const invoicesHistory = syncedInvoices;
 
   const customerSuggestions = useMemo(
@@ -329,7 +441,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         query: customerName,
         limit: 8,
       }),
-    [invoicesHistory, customerName]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [invoicesHistory, customerName, ledgerRefreshTick]
   );
 
   useEffect(() => {
@@ -383,17 +496,13 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         fallbackPhone: customerPhone,
         fallbackAddress: customerAddress,
       }),
-    [invoicesHistory, customerName, customerPhone, customerAddress]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [invoicesHistory, customerName, customerPhone, customerAddress, ledgerRefreshTick]
   );
 
   const automaticLedgerBalance = useMemo(
     () => resolveAutomaticLedgerBalance(customerLedgerSummary),
     [customerLedgerSummary]
-  );
-
-  const selectedItem = useMemo(
-    () => catalog.find((c) => c.id === selectedCatalogId) ?? null,
-    [catalog, selectedCatalogId]
   );
 
   const filteredCatalog = useMemo(
@@ -455,28 +564,11 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     }
   }, [isItemDropdownOpen, highlightedIndex]);
 
-  const resolvePackUnit = useCallback(
-    (item: InventoryItemRecord | null): SellingUnitMode =>
-      normalizePackUnitMode(getDefaultSellingMode(item), "pcs"),
-    []
-  );
-
-  useEffect(() => {
-    const normalized = normalizePackUnitMode(selectedSellingMode, "pcs");
-    if (normalized !== selectedSellingMode) {
-      setSelectedSellingMode(normalized);
-    }
-  }, [selectedSellingMode]);
-
-  const sellingModeOptions = useMemo(
-    () => getSellingModeOptions(selectedItem),
-    [selectedItem]
-  );
-
   const activeSellingOption = useMemo(
     () =>
       sellingModeOptions.find((opt) => opt.mode === selectedSellingMode) ??
-      sellingModeOptions[sellingModeOptions.length - 1] ?? {
+      sellingModeOptions.find((opt) => opt.mode === "pcs") ??
+      sellingModeOptions[0] ?? {
         mode: "pcs" as SellingUnitMode,
         label: "Pcs",
         multiplier: 1,
@@ -489,12 +581,16 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     [selectedItem, warehouseId]
   );
 
-  const selectedItemStockBreakdown = useMemo(
+  const selectedItemStockSnapshot = useMemo(
     () =>
       selectedItem
-        ? getItemUnitBreakdown(selectedItem, selectedItemStock)
+        ? buildStockBreakdownSnapshot({
+            item: selectedItem,
+            warehouseId,
+            requiredPcs: 0,
+          })
         : null,
-    [selectedItem, selectedItemStock]
+    [selectedItem, warehouseId]
   );
 
   const selectedItemUnitCost = useMemo(
@@ -507,6 +603,17 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
 
   const parsedQty = normalizePositiveQty(qtyInput, 0);
   const parsedRate = normalizeNonNegativeRate(rateInput);
+
+  const isRateBelowOrEqualCost = useMemo(
+    () =>
+      Boolean(
+        selectedItem &&
+          selectedItemUnitCost > 0 &&
+          parsedRate > 0 &&
+          parsedRate <= selectedItemUnitCost + 1e-6
+      ),
+    [selectedItem, selectedItemUnitCost, parsedRate]
+  );
 
   const quickLinePreviewTotal = useMemo(
     () =>
@@ -562,13 +669,43 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     [lines, settings, automaticLedgerBalance, paymentMode, parsedPaidAmount]
   );
 
+  useEffect(() => {
+    if (paymentMode !== "creditAccount") {
+      if (paidAmountInput !== "") setPaidAmountInput("");
+      return;
+    }
+    const trimmed = paidAmountInput.trim();
+    if (trimmed === "") return;
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num < 0) {
+      setPaidAmountInput("");
+      return;
+    }
+    if (num > totals.grandTotal + 1e-6) {
+      setPaidAmountInput(
+        totals.grandTotal > 0 ? String(totals.grandTotal) : ""
+      );
+    }
+  }, [paymentMode, paidAmountInput, totals.grandTotal]);
+
+  const totalTaxAmount = useMemo(
+    () =>
+      Math.round(
+        (Number(totals.salesTaxAmount || 0) +
+          Number(totals.withholdingAmount || 0)) *
+          100
+      ) / 100,
+    [totals.salesTaxAmount, totals.withholdingAmount]
+  );
+
   const invoiceProfitSummary = useMemo(
     () =>
       calculateInvoiceProfitSummary({
         lines,
         catalogItems: catalog,
+        settings,
       }),
-    [lines, catalog]
+    [lines, catalog, settings]
   );
 
   const invoiceNoPreview = useMemo(
@@ -577,6 +714,85 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   );
 
   const currencySymbol = settings.billing?.currencySymbol || "Rs.";
+
+  const printableReceiptData: ThermalReceiptData | null = useMemo(() => {
+    if (lines.length > 0) {
+      const draftInvoice: SavedInvoiceRecord = {
+        id: `draft-${invoiceNoPreview}`,
+        invoiceNumber: invoiceNoPreview,
+        dateIso: new Date().toISOString(),
+        warehouseId,
+        customerName: customerName.trim() || "Walk-in Customer",
+        customerPhone,
+        customerAddress,
+        salesAgentId,
+        paymentMode,
+        items: lines,
+        totals,
+        notes: invoiceNotes,
+        includesPreviousBalanceInTotal: true,
+        newInvoiceAmount: totals.currentInvoiceTotal,
+        newInvoiceBalanceDue: totals.newInvoiceBalanceDue,
+        previousBalance: automaticLedgerBalance,
+        paidAmount: totals.paidAmount,
+        balanceDue: totals.balanceDue,
+      };
+      return buildThermalReceiptData({
+        invoice: draftInvoice,
+        settings,
+        previousBalance: automaticLedgerBalance,
+      });
+    }
+
+    const fallbackInvoice =
+      lastPrintedInvoice ||
+      (Array.isArray(invoicesHistory) && invoicesHistory.length > 0
+        ? invoicesHistory[0]
+        : null);
+
+    if (fallbackInvoice) {
+      return buildThermalReceiptData({
+        invoice: fallbackInvoice,
+        settings,
+      });
+    }
+
+    return null;
+  }, [
+    lines,
+    invoiceNoPreview,
+    warehouseId,
+    customerName,
+    customerPhone,
+    customerAddress,
+    salesAgentId,
+    paymentMode,
+    totals,
+    invoiceNotes,
+    automaticLedgerBalance,
+    settings,
+    lastPrintedInvoice,
+    invoicesHistory,
+  ]);
+
+  useEffect(() => {
+    syncHostPrintReceiptStage(printableReceiptData);
+    return () => {
+      syncHostPrintReceiptStage(null);
+    };
+  }, [printableReceiptData]);
+
+  useEffect(() => {
+    const onCtrlPrint = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "p") {
+        if (printableReceiptData) {
+          syncHostPrintReceiptStage(printableReceiptData);
+        }
+      }
+    };
+    window.addEventListener("keydown", onCtrlPrint);
+    return () => window.removeEventListener("keydown", onCtrlPrint);
+  }, [printableReceiptData]);
 
   const resetItemFieldsToBlank = useCallback(
     (focusSearch = false) => {
@@ -587,6 +803,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
       setQtyInput("1");
       setRateInput("");
       setIsItemDropdownOpen(false);
+      setIsPackDropdownOpen(false);
       if (focusSearch) {
         focusField("search");
       }
@@ -604,13 +821,49 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   const handleWarehouseChange = (nextWhId: string) => {
     setWarehouseId(nextWhId);
     persistPreferredWarehouseId(nextWhId);
-    setLines((prev) =>
-      syncLinesStockForWarehouse({
-        lines: prev,
-        catalogItems: catalog,
-        warehouseId: nextWhId,
-      })
-    );
+    const updatedLines = syncLinesStockForWarehouse({
+      lines,
+      catalogItems: catalog,
+      warehouseId: nextWhId,
+    });
+    setLines(updatedLines);
+
+    const stockWarning = validateLinesStockForWarehouse({
+      lines: updatedLines,
+      catalogItems: catalog,
+      warehouseId: nextWhId,
+      allowNegativeStock: Boolean(settings.inventoryRules?.allowNegativeStock),
+    });
+    if (stockWarning) {
+      setWarningPopup(stockWarning);
+    }
+  };
+
+  const handlePaymentModeChange = (nextMode: PaymentModeKey) => {
+    setPaymentMode(nextMode);
+    setPaidAmountInput("");
+  };
+
+  const handlePaidAmountInputChange = (rawVal: string) => {
+    const sanitized = sanitizeNonNegativeInput(rawVal, true);
+    const num = Number(sanitized);
+    if (
+      sanitized.trim() !== "" &&
+      Number.isFinite(num) &&
+      num > totals.grandTotal + 1e-6
+    ) {
+      setWarningPopup({
+        title: "Paid Amount Exceeds Net Total",
+        message: `Paid Now (${currencySymbol} ${formatTwoDecimalNumber(
+          num
+        )}) cannot be greater than Net Total (${currencySymbol} ${formatTwoDecimalNumber(
+          totals.grandTotal
+        )}).`,
+      });
+      setPaidAmountInput(String(totals.grandTotal));
+      return;
+    }
+    setPaidAmountInput(sanitized);
   };
 
   const handleSalesAgentChange = (nextAgentId: string) => {
@@ -623,8 +876,10 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
       nextCustomerName: nextName,
       currentCustomerPhone: customerPhone,
       currentCustomerAddress: customerAddress,
+      previousCustomerName: lastCustomerNameForDiff,
       invoices: invoicesHistory,
     });
+    setLastCustomerNameForDiff(resolved.customerName);
     setCustomerName(resolved.customerName);
     setCustomerPhone(resolved.customerPhone);
     setCustomerAddress(resolved.customerAddress);
@@ -632,11 +887,13 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   };
 
   const handleSelectCustomerSuggestion = (entry: CustomerDirectoryOption) => {
+    setLastCustomerNameForDiff(entry.name);
     setCustomerName(entry.name);
     if (entry.phone) setCustomerPhone(entry.phone);
     if (entry.address) setCustomerAddress(entry.address);
     setIsCustomerDropdownOpen(false);
     setCustomerHighlightedIndex(-1);
+    focusField("search");
   };
 
   const handleCustomerPhoneInput = (rawValue: string) => {
@@ -644,27 +901,75 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
   };
 
   const handleSelectCatalogItem = (item: InventoryItemRecord) => {
+    const profile = buildItemInventoryPackProfile(item);
+    const desiredDefault = normalizePackUnitMode(
+      getDefaultSellingMode(item),
+      "pcs"
+    );
+    const validMode =
+      profile.options.find((opt) => opt.mode === desiredDefault)?.mode ||
+      profile.options.find((opt) => opt.mode === "pcs")?.mode ||
+      profile.options[0]?.mode ||
+      "pcs";
+
+    const idx = Math.max(
+      0,
+      profile.options.findIndex((opt) => opt.mode === validMode)
+    );
+
     setSelectedCatalogId(item.id);
     setItemSearchQuery(item.name);
-    setSelectedSellingMode(resolvePackUnit(item));
+    setSelectedSellingMode(validMode);
+    setPackHighlightedIndex(idx);
     setIsItemDropdownOpen(false);
-    focusField("rate");
+    setIsPackDropdownOpen(true);
+
+    setTimeout(() => {
+      packTriggerRef.current?.focus();
+    }, 15);
   };
+
+  const handleSelectPackOption = useCallback(
+    (mode: SellingUnitMode, advanceToQty = true) => {
+      setSelectedSellingMode(mode);
+      setIsPackDropdownOpen(false);
+      if (advanceToQty) {
+        focusField("qty");
+      }
+    },
+    [focusField]
+  );
 
   const handleEditLine = useCallback(
     (line: InvoiceLineItem) => {
       if (locked) return;
-      const matchedCatalogItem =
-        catalog.find((c) => c.id === line.itemId) || null;
-      const validMode = normalizePackUnitMode(line.sellingMode, "pcs");
+      const matchedCatalogItem = catalogById.get(line.itemId) || null;
+      const itemOptions = buildItemInventoryPackProfile(matchedCatalogItem).options;
+      const normalizedMode = normalizePackUnitMode(line.sellingMode, "pcs");
+      const validMode =
+        itemOptions.find((opt) => opt.mode === normalizedMode)?.mode ||
+        itemOptions.find((opt) => opt.mode === "pcs")?.mode ||
+        "pcs";
+
+      const idx = Math.max(
+        0,
+        itemOptions.findIndex((opt) => opt.mode === validMode)
+      );
+
       setEditingLineId(line.id);
       setSelectedCatalogId(line.itemId);
       setItemSearchQuery(line.name);
       setSelectedSellingMode(validMode);
+      setPackHighlightedIndex(idx);
       setQtyInput(String(line.qty || 1));
       setRateInput(line.unitPrice > 0 ? String(line.unitPrice) : "");
       setIsItemDropdownOpen(false);
-      focusField("qty");
+      setIsPackDropdownOpen(true);
+
+      setTimeout(() => {
+        packTriggerRef.current?.focus();
+      }, 15);
+
       if (!matchedCatalogItem) {
         setWarningPopup({
           title: "Item Not Found",
@@ -673,7 +978,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         });
       }
     },
-    [locked, catalog, focusField]
+    [locked, catalogById]
   );
 
   const handleAddLine = useCallback(() => {
@@ -708,13 +1013,14 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         unitCostText: result.unitCostText,
         totalCostText: result.totalCostText,
         enteredRateText: result.enteredRateText,
+        stockDetails: result.stockDetails,
         focusTarget: result.focusTarget,
       });
       return;
     }
 
     setLines(result.nextLines);
-    resetItemFieldsToBlank(false);
+    resetItemFieldsToBlank(true);
     setIsItemDropdownOpen(false);
   }, [
     locked,
@@ -811,8 +1117,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         align: "center",
         widthClass: "w-24",
         render: (line) => {
-          const matchedCatalogItem =
-            catalog.find((c) => c.id === line.itemId) ?? null;
+          const matchedCatalogItem = catalogById.get(line.itemId) ?? null;
           const { profit: lineProfit } = calculateLineProfit({
             line,
             catalogItem: matchedCatalogItem,
@@ -878,7 +1183,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         ),
       },
     ],
-    [locked, handleEditLine, handleRemoveLine, catalog]
+    [locked, handleEditLine, handleRemoveLine, catalogById]
   );
 
   const handleSaveInvoice = useCallback(
@@ -899,6 +1204,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
       setIsSavingInvoice(true);
 
       try {
+        invalidateCustomerLedgerCache();
         const result = validateAndBuildInvoice({
           settings,
           warehouseId,
@@ -924,13 +1230,14 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         }
 
         const savedInvoice = result.invoice;
-        const receiptData = shouldPrint
-          ? buildThermalReceiptData({
-              invoice: savedInvoice,
-              settings,
-              previousBalance: automaticLedgerBalance,
-            })
-          : null;
+        setLastPrintedInvoice(savedInvoice);
+
+        const receiptData = buildThermalReceiptData({
+          invoice: savedInvoice,
+          settings,
+          previousBalance: automaticLedgerBalance,
+        });
+        syncHostPrintReceiptStage(receiptData);
 
         if (result.nextInventoryItems) {
           onInventoryChange?.(result.nextInventoryItems);
@@ -963,6 +1270,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         );
 
         setLines([]);
+        setLastCustomerNameForDiff("");
         setCustomerName("");
         setCustomerPhone("");
         setCustomerAddress("");
@@ -970,7 +1278,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         setInvoiceNotes("");
         setPaidAmountInput("");
         setPaymentMode(defaultPaymentMode);
-        resetItemFieldsToBlank(false);
+        resetItemFieldsToBlank(true);
 
         if (shouldPrint && receiptData) {
           const opened = print80mmReceipt(receiptData);
@@ -1023,8 +1331,39 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         } else {
           handleSaveInvoice(false);
         }
-      } else if (
+        return;
+      }
+
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        const keyLower = e.key.toLowerCase();
+        if (keyLower === "i") {
+          e.preventDefault();
+          focusField("search");
+          return;
+        }
+        if (keyLower === "c") {
+          e.preventDefault();
+          focusField("customer");
+          return;
+        }
+        if (keyLower === "d") {
+          e.preventDefault();
+          if (lines.length > 0 && !locked) {
+            handleClearBill();
+          }
+          return;
+        }
+      }
+
+      const activeTag = document.activeElement?.tagName?.toLowerCase();
+      const isTypingField =
+        activeTag === "input" ||
+        activeTag === "textarea" ||
+        activeTag === "select";
+
+      if (
         e.altKey &&
+        !isTypingField &&
         (e.key === "Delete" || e.key === "Backspace") &&
         lines.length > 0 &&
         !locked
@@ -1035,10 +1374,100 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     };
     document.addEventListener("keydown", onShortcut);
     return () => document.removeEventListener("keydown", onShortcut);
-  }, [warningPopup, handleSaveInvoice, handleClearBill, lines.length, locked]);
+  }, [
+    warningPopup,
+    handleSaveInvoice,
+    handleClearBill,
+    lines.length,
+    locked,
+    focusField,
+  ]);
+
+  const stockBadgeText = useMemo(() => {
+    if (!selectedItem || !selectedItemStockSnapshot) return "";
+
+    const rawItem = selectedItem as InventoryItemRecord & Record<string, unknown>;
+    const masterLabel =
+      String(
+        rawItem.masterUnit ??
+          rawItem.masterUnitName ??
+          rawItem.cartonLabel ??
+          rawItem.cartonName ??
+          ""
+      ).trim() ||
+      itemPackProfile.masterLabel ||
+      selectedItemStockSnapshot.masterLabel ||
+      "Carton";
+
+    const subLabel =
+      String(
+        rawItem.subUnit ??
+          rawItem.subUnitName ??
+          rawItem.boxLabel ??
+          rawItem.boxName ??
+          ""
+      ).trim() ||
+      itemPackProfile.subLabel ||
+      selectedItemStockSnapshot.subLabel ||
+      "";
+
+    const hasMaster =
+      Boolean(
+        String(
+          rawItem.masterUnit ??
+            rawItem.masterUnitName ??
+            rawItem.cartonLabel ??
+            rawItem.cartonName ??
+            ""
+        ).trim()
+      ) ||
+      itemPackProfile.masterPcs > 1 ||
+      selectedItemStockSnapshot.wholeMasterQty > 0;
+
+    const hasSub =
+      Boolean(
+        String(
+          rawItem.subUnit ??
+            rawItem.subUnitName ??
+            rawItem.boxLabel ??
+            rawItem.boxName ??
+            ""
+        ).trim()
+      ) ||
+      itemPackProfile.subPcs > 1 ||
+      selectedItemStockSnapshot.wholeSubQty > 0;
+
+    const parts: string[] = [];
+
+    if (hasMaster && masterLabel) {
+      parts.push(
+        `${masterLabel} (${formatCleanNumber(selectedItemStockSnapshot.wholeMasterQty)})`
+      );
+    }
+
+    if (hasSub && subLabel) {
+      parts.push(
+        `${subLabel} (${formatCleanNumber(selectedItemStockSnapshot.wholeSubQty)})`
+      );
+    }
+
+    parts.push(`Pcs(${formatCleanNumber(selectedItemStock)})`);
+
+    return parts.join(" ");
+  }, [
+    selectedItem,
+    selectedItemStockSnapshot,
+    selectedItemStock,
+    itemPackProfile,
+  ]);
+
+  const hasCreditDueChip = paymentMode === "creditAccount" && totals.balanceDue > 0;
+  const hasTaxChip = totalTaxAmount > 0;
+  const summaryChipCount =
+    5 + (hasCreditDueChip ? 1 : 0) + (hasTaxChip ? 1 : 0);
 
   return (
-    <div className="invoice-screen-ui h-full w-full flex flex-col gap-2 overflow-hidden text-slate-100 select-none sm:select-auto">
+    <div className="invoice-screen-ui h-full w-full flex flex-col gap-2 overflow-visible text-slate-100 select-text">
       <style jsx global>{`
         .sbt-app-scroll {
           scrollbar-width: thin;
@@ -1127,6 +1556,76 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                 {warningPopup.message}
               </div>
 
+              {warningPopup.stockDetails && (
+                <div
+                  style={getChipStyle()}
+                  className="p-2.5 space-y-2 border-amber-400/30"
+                >
+                  <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                    <span>Inventory Stock Breakdown</span>
+                    <span className="font-mono text-rose-300">
+                      Shortage:{" "}
+                      {formatTwoDecimalNumber(
+                        warningPopup.stockDetails.shortagePcs
+                      )}{" "}
+                      pcs
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2 flex flex-col gap-0.5">
+                      <span className="text-[10px] font-semibold text-slate-400 truncate">
+                        {warningPopup.stockDetails.masterLabel || "Carton"}
+                      </span>
+                      <span className="font-mono text-xs font-bold tabular-nums text-cyan-300">
+                        {formatTwoDecimalNumber(
+                          warningPopup.stockDetails.wholeMasterQty
+                        )}{" "}
+                        <span className="text-[10px] text-slate-400">
+                          (
+                          {formatTwoDecimalNumber(
+                            warningPopup.stockDetails.masterQty
+                          )}
+                          )
+                        </span>
+                      </span>
+                    </div>
+                    <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2 flex flex-col gap-0.5">
+                      <span className="text-[10px] font-semibold text-slate-400 truncate">
+                        {warningPopup.stockDetails.subLabel || "Sub Unit"}
+                      </span>
+                      <span className="font-mono text-xs font-bold tabular-nums text-amber-300">
+                        {formatTwoDecimalNumber(
+                          warningPopup.stockDetails.wholeSubQty
+                        )}{" "}
+                        <span className="text-[10px] text-slate-400">
+                          (
+                          {formatTwoDecimalNumber(
+                            warningPopup.stockDetails.subQty
+                          )}
+                          )
+                        </span>
+                      </span>
+                    </div>
+                    <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2 flex flex-col gap-0.5">
+                      <span className="text-[10px] font-semibold text-slate-400">
+                        Loose / Total Pcs
+                      </span>
+                      <span className="font-mono text-xs font-bold tabular-nums text-emerald-300">
+                        {formatTwoDecimalNumber(
+                          warningPopup.stockDetails.loosePcs
+                        )}{" "}
+                        <span className="text-[10px] text-slate-400">
+                          /{" "}
+                          {formatTwoDecimalNumber(
+                            warningPopup.stockDetails.totalPcs
+                          )}
+                        </span>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {(warningPopup.unitCostText ||
                 warningPopup.totalCostText ||
                 warningPopup.enteredRateText) && (
@@ -1214,14 +1713,14 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         </div>
       )}
 
-      {/* Top Billing Strip: Invoice Meta + Party Details */}
+      {/* Top Billing Strip */}
       <div
         style={getPanelStyle()}
-        className="relative p-2 shrink-0 shadow-lg space-y-1.5"
+        className="relative z-30 p-2 shrink-0 shadow-lg space-y-1.5 overflow-visible"
       >
         <span className="absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-cyan-400 via-sky-500 to-emerald-400 rounded-t-xl" />
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 items-end">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 items-end overflow-visible">
           <div className="flex flex-col gap-0.5">
             <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
               <Hash className="h-2.5 w-2.5 text-cyan-400" />
@@ -1238,33 +1737,39 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-col gap-0.5">
+          <div className="relative z-40 flex flex-col gap-0.5 overflow-visible">
             <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
               <Warehouse className="h-2.5 w-2.5 text-cyan-400" />
               <span>Warehouse</span>
             </span>
-            <SelectInput
-              value={warehouseId}
-              onChange={(e) => handleWarehouseChange(e.target.value)}
-              disabled={locked}
-              options={
-                activeWarehouses.length > 0
-                  ? activeWarehouses.map((w) => ({
-                      value: w.id,
-                      label: w.name || w.code,
-                    }))
-                  : [{ value: "wh-main", label: "Main Warehouse" }]
-              }
-              className={`${FIELD_CLASS} w-full`}
-            />
+            <div className="relative z-40">
+              <SelectInput
+                value={warehouseId}
+                onChange={(e) => handleWarehouseChange(e.target.value)}
+                disabled={locked}
+                options={
+                  activeWarehouses.length > 0
+                    ? activeWarehouses.map((w) => ({
+                        value: w.id,
+                        label: w.name || w.code,
+                      }))
+                    : [{ value: "wh-main", label: "Main Warehouse" }]
+                }
+                className={`${FIELD_CLASS} w-full relative z-40`}
+              />
+            </div>
           </div>
 
-          <div ref={customerPickerRef} className="flex flex-col gap-0.5 relative">
+          <div
+            ref={customerPickerRef}
+            className="relative z-40 flex flex-col gap-0.5 overflow-visible"
+          >
             <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
               <User className="h-2.5 w-2.5 text-cyan-400" />
               <span>Customer Name</span>
             </span>
             <input
+              ref={customerNameInputRef}
               type="search"
               role="combobox"
               aria-expanded={
@@ -1308,16 +1813,20 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                       direction: "up",
                     })
                   );
-                } else if (
-                  e.key === "Enter" &&
-                  isCustomerDropdownOpen &&
-                  customerHighlightedIndex >= 0 &&
-                  customerSuggestions[customerHighlightedIndex]
-                ) {
+                } else if (e.key === "Enter") {
                   e.preventDefault();
-                  handleSelectCustomerSuggestion(
+                  if (
+                    isCustomerDropdownOpen &&
+                    customerHighlightedIndex >= 0 &&
                     customerSuggestions[customerHighlightedIndex]
-                  );
+                  ) {
+                    handleSelectCustomerSuggestion(
+                      customerSuggestions[customerHighlightedIndex]
+                    );
+                  } else {
+                    setIsCustomerDropdownOpen(false);
+                    focusField("search");
+                  }
                 } else if (e.key === "Escape") {
                   setIsCustomerDropdownOpen(false);
                 }
@@ -1333,7 +1842,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                   role="listbox"
                   aria-label="Customer suggestions"
                   style={getPanelStyle()}
-                  className="sbt-app-scroll absolute top-full left-0 right-0 mt-1 max-h-44 overflow-auto z-30 p-1 space-y-0.5 shadow-2xl min-w-[210px]"
+                  className="sbt-app-scroll absolute top-full left-0 right-0 mt-1 max-h-44 overflow-auto z-50 p-1 space-y-0.5 shadow-2xl min-w-[210px]"
                 >
                   {customerSuggestions.map((entry, idx) => {
                     const isHighlighted = customerHighlightedIndex === idx;
@@ -1415,36 +1924,42 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
             />
           </div>
 
-          <div className="flex flex-col gap-0.5">
+          <div className="relative z-40 flex flex-col gap-0.5 overflow-visible">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
               Payment Mode
             </span>
-            <SelectInput
-              value={paymentMode}
-              onChange={(e) => setPaymentMode(e.target.value as PaymentModeKey)}
-              disabled={locked}
-              options={paymentModes.map((m) => ({
-                value: m.key,
-                label: m.label,
-              }))}
-              className={`${FIELD_CLASS} w-full`}
-            />
+            <div className="relative z-40">
+              <SelectInput
+                value={paymentMode}
+                onChange={(e) =>
+                  handlePaymentModeChange(e.target.value as PaymentModeKey)
+                }
+                disabled={locked}
+                options={paymentModes.map((m) => ({
+                  value: m.key,
+                  label: m.label,
+                }))}
+                className={`${FIELD_CLASS} w-full relative z-40`}
+              />
+            </div>
           </div>
 
-          <div className="flex flex-col gap-0.5">
+          <div className="relative z-40 flex flex-col gap-0.5 overflow-visible">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
               Sales Channel
             </span>
-            <SelectInput
-              value={salesAgentId}
-              onChange={(e) => handleSalesAgentChange(e.target.value)}
-              disabled={locked}
-              options={SALES_CHANNEL_DEFINITIONS.map((ch) => ({
-                value: ch.value,
-                label: ch.label,
-              }))}
-              className={`${FIELD_CLASS} w-full`}
-            />
+            <div className="relative z-40">
+              <SelectInput
+                value={salesAgentId}
+                onChange={(e) => handleSalesAgentChange(e.target.value)}
+                disabled={locked}
+                options={SALES_CHANNEL_DEFINITIONS.map((ch) => ({
+                  value: ch.value,
+                  label: ch.label,
+                }))}
+                className={`${FIELD_CLASS} w-full relative z-40`}
+              />
+            </div>
           </div>
 
           <div className="flex flex-col gap-0.5">
@@ -1535,11 +2050,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                   value={paidAmountInput}
                   disabled={locked}
                   onKeyDown={(e) => blockNonPositiveNumericKeys(e, true)}
-                  onChange={(e) =>
-                    setPaidAmountInput(
-                      sanitizeNonNegativeInput(e.target.value, true)
-                    )
-                  }
+                  onChange={(e) => handlePaidAmountInputChange(e.target.value)}
                   style={getFieldSurfaceStyle()}
                   className="h-6 w-24 px-1.5 text-center font-mono text-[11px] tabular-nums outline-none focus:border-cyan-400"
                 />
@@ -1572,13 +2083,13 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
             ? "rgba(52, 211, 153, 0.55)"
             : "rgba(56, 189, 248, 0.22)",
         }}
-        className="p-2 shrink-0 shadow-md"
+        className="relative z-20 p-2 shrink-0 shadow-md overflow-visible"
       >
-        <div className="grid grid-cols-12 gap-2 items-end">
+        <div className="grid grid-cols-12 gap-2 items-end overflow-visible">
           {/* Item Search Combobox */}
           <div
             ref={itemPickerRef}
-            className="col-span-12 md:col-span-5 relative flex flex-col gap-1 min-w-0"
+            className="col-span-12 md:col-span-5 relative z-30 flex flex-col gap-1 min-w-0 overflow-visible"
           >
             <div className="flex items-center justify-between text-[10px] px-0.5 gap-1">
               <span className="inline-flex items-center gap-1 font-bold uppercase tracking-wider text-cyan-300 truncate">
@@ -1588,26 +2099,21 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                 </span>
               </span>
               {selectedItem && (
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                   {selectedItemUnitCost > 0 && (
                     <span className="rounded bg-amber-500/15 border border-amber-400/25 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-amber-300 tabular-nums">
                       Cost/{activeSellingOption.label}: {currencySymbol}{" "}
-                      {formatCleanNumber(selectedItemUnitCost)}
+                      {formatTwoDecimalNumber(selectedItemUnitCost)}
                     </span>
                   )}
                   <span
-                    title={
-                      selectedItemStockBreakdown
-                        ? `${formatCleanNumber(selectedItemStockBreakdown.masterUnitsInStock)} Ctn · ${formatCleanNumber(selectedItemStockBreakdown.subUnitsInStock)} Sub`
-                        : undefined
-                    }
                     className={`rounded px-1.5 py-0.2 font-mono text-[10px] font-bold tabular-nums ${
                       selectedItemStock > 0
                         ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
                         : "bg-rose-500/15 text-rose-300 border border-rose-500/25"
                     }`}
                   >
-                    {formatCleanNumber(selectedItemStock)} pcs
+                    {stockBadgeText}
                   </span>
                 </div>
               )}
@@ -1675,7 +2181,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                     } else if (filteredCatalog.length > 0 && !selectedItem) {
                       handleSelectCatalogItem(filteredCatalog[0]);
                     } else if (selectedItem) {
-                      handleAddLine();
+                      focusField("pack");
                     }
                   } else if (e.key === "Escape") {
                     setIsItemDropdownOpen(false);
@@ -1704,7 +2210,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                 role="listbox"
                 aria-label="Matching invoice items"
                 style={getPanelStyle()}
-                className="sbt-app-scroll absolute top-full left-0 right-0 mt-1 max-h-52 overflow-auto z-30 p-1 space-y-0.5 shadow-2xl"
+                className="sbt-app-scroll absolute top-full left-0 right-0 mt-1 max-h-56 overflow-auto z-50 p-1 space-y-0.5 shadow-2xl"
               >
                 {filteredCatalog.length === 0 ? (
                   <div className="px-2.5 py-2 text-[11px] text-center text-slate-400">
@@ -1715,6 +2221,14 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                     const isSelected = item.id === selectedCatalogId;
                     const isHovered =
                       hoveredItemId === item.id || highlightedIndex === idx;
+                    const itemStock = getItemTotalStock(item, warehouseId);
+                    const rowProfile = buildItemInventoryPackProfile(item);
+                    const packHint =
+                      rowProfile.subPcs > 1
+                        ? `${rowProfile.subLabel || "Sub"}×${formatCleanNumber(rowProfile.subPcs)}`
+                        : rowProfile.masterPcs > 1
+                          ? `${rowProfile.masterLabel}×${formatCleanNumber(rowProfile.masterPcs)}`
+                          : "";
 
                     return (
                       <button
@@ -1747,18 +2261,44 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                           >
                             {item.sku}
                           </span>
-                          <span className="truncate">{item.name}</span>
+                          <span className="truncate font-medium">
+                            {item.name}
+                          </span>
+                          {item.urduName && (
+                            <span
+                              dir="rtl"
+                              className={`font-urdu text-xs shrink-0 ${
+                                isSelected ? "text-slate-950" : "text-slate-400"
+                              }`}
+                            >
+                              {item.urduName}
+                            </span>
+                          )}
                         </div>
-                        {item.urduName && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {packHint && (
+                            <span
+                              className={`font-mono text-[9px] px-1.5 py-0.5 rounded ${
+                                isSelected
+                                  ? "bg-slate-950/15 text-slate-950"
+                                  : "bg-slate-900/90 text-slate-400 border border-slate-700/70"
+                              }`}
+                            >
+                              {packHint}
+                            </span>
+                          )}
                           <span
-                            dir="rtl"
-                            className={`font-urdu text-xs shrink-0 ${
-                              isSelected ? "text-slate-950" : "text-slate-400"
+                            className={`font-mono text-[10px] font-bold tabular-nums px-1.5 py-0.5 rounded ${
+                              isSelected
+                                ? "bg-slate-950/20 text-slate-950"
+                                : itemStock > 0
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "bg-rose-500/15 text-rose-300"
                             }`}
                           >
-                            {item.urduName}
+                            {formatTwoDecimalNumber(itemStock)} pcs
                           </span>
-                        )}
+                        </div>
                       </button>
                     );
                   })
@@ -1767,31 +2307,148 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
             )}
           </div>
 
-          {/* Pack / Unit */}
-          <div className="col-span-6 sm:col-span-2 md:col-span-1 flex flex-col gap-1 min-w-0">
+          {/* Pack / Unit Auto-Open Keyboard Listbox */}
+          <div
+            ref={packPickerRef}
+            className="col-span-6 sm:col-span-2 md:col-span-1 relative z-30 flex flex-col gap-1 min-w-0 overflow-visible"
+          >
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 text-center truncate">
               Pack
             </span>
-            <select
+            <button
+              ref={packTriggerRef}
+              type="button"
+              role="combobox"
+              aria-expanded={isPackDropdownOpen}
               aria-label="Selling Unit Mode"
-              value={selectedSellingMode}
-              onChange={(e) =>
-                setSelectedSellingMode(
-                  normalizePackUnitMode(e.target.value, "pcs")
-                )
-              }
               disabled={locked || !selectedItem}
-              style={getFieldSurfaceStyle()}
-              className={`${FIELD_CLASS} w-full px-1 font-semibold text-center outline-none focus:border-cyan-400 disabled:opacity-50`}
+              onFocus={() => {
+                if (!locked && selectedItem) {
+                  const activeIdx = Math.max(
+                    0,
+                    sellingModeOptions.findIndex(
+                      (o) => o.mode === selectedSellingMode
+                    )
+                  );
+                  setPackHighlightedIndex(activeIdx);
+                  setIsPackDropdownOpen(true);
+                }
+              }}
+              onClick={() => {
+                if (!locked && selectedItem) {
+                  setIsPackDropdownOpen((prev) => !prev);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (!selectedItem || locked) return;
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  if (!isPackDropdownOpen) {
+                    setIsPackDropdownOpen(true);
+                    return;
+                  }
+                  setPackHighlightedIndex((prev) =>
+                    getNextDropdownHighlightIndex({
+                      currentIndex: prev,
+                      itemCount: sellingModeOptions.length,
+                      direction: "down",
+                    })
+                  );
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  if (!isPackDropdownOpen) {
+                    setIsPackDropdownOpen(true);
+                    return;
+                  }
+                  setPackHighlightedIndex((prev) =>
+                    getNextDropdownHighlightIndex({
+                      currentIndex: prev,
+                      itemCount: sellingModeOptions.length,
+                      direction: "up",
+                    })
+                  );
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  const chosen =
+                    sellingModeOptions[packHighlightedIndex] ??
+                    activeSellingOption;
+                  handleSelectPackOption(chosen.mode, true);
+                } else if (e.key === "Tab" && !e.shiftKey) {
+                  e.preventDefault();
+                  const chosen =
+                    sellingModeOptions[packHighlightedIndex] ??
+                    activeSellingOption;
+                  handleSelectPackOption(chosen.mode, true);
+                } else if (e.key === "Escape") {
+                  setIsPackDropdownOpen(false);
+                } else if (/^[1-9]$/.test(e.key)) {
+                  const numIdx = Number(e.key) - 1;
+                  if (sellingModeOptions[numIdx]) {
+                    e.preventDefault();
+                    setPackHighlightedIndex(numIdx);
+                    handleSelectPackOption(sellingModeOptions[numIdx].mode, true);
+                  }
+                }
+              }}
+              style={{
+                ...getFieldSurfaceStyle(),
+                borderColor: isPackDropdownOpen
+                  ? "rgba(34, 211, 238, 0.75)"
+                  : "rgba(148, 163, 184, 0.22)",
+              }}
+              className={`${FIELD_CLASS} w-full px-1.5 font-semibold text-center flex items-center justify-between gap-1 outline-none focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/25 disabled:opacity-50 cursor-pointer`}
             >
-              {sellingModeOptions.map((opt) => (
-                <option key={opt.mode} value={opt.mode}>
-                  {opt.multiplier > 1
-                    ? `${opt.label} (×${formatCleanNumber(opt.multiplier)})`
-                    : opt.label}
-                </option>
-              ))}
-            </select>
+              <span className="truncate flex-1 text-center">
+                {activeSellingOption.label}
+              </span>
+              <ChevronDown
+                className={`h-3 w-3 text-cyan-300 shrink-0 transition-transform duration-150 ${
+                  isPackDropdownOpen ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+
+            {isPackDropdownOpen && !locked && selectedItem && (
+              <div
+                role="listbox"
+                aria-label="Pack options"
+                style={getPanelStyle()}
+                className="sbt-app-scroll absolute top-full left-0 mt-1 min-w-[165px] max-h-48 overflow-auto z-50 p-1 space-y-0.5 shadow-2xl"
+              >
+                {sellingModeOptions.map((opt, idx) => {
+                  const isCurrent = opt.mode === activeSellingOption.mode;
+                  const isHighlighted = packHighlightedIndex === idx;
+
+                  return (
+                    <button
+                      key={opt.mode}
+                      ref={(el) => {
+                        packOptionRefs.current[idx] = el;
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={isCurrent}
+                      onMouseEnter={() => setPackHighlightedIndex(idx)}
+                      onClick={() => handleSelectPackOption(opt.mode, true)}
+                      className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left text-xs cursor-pointer transition-colors ${
+                        isHighlighted
+                          ? "bg-cyan-500 text-slate-950 font-bold"
+                          : isCurrent
+                            ? "bg-slate-800/95 text-cyan-300 border border-cyan-400/35 font-semibold"
+                            : "text-slate-200 hover:bg-slate-800/75"
+                      }`}
+                    >
+                      <span className="truncate">
+                        {opt.multiplier > 1
+                          ? `${opt.label} (×${formatCleanNumber(opt.multiplier)})`
+                          : opt.label}
+                      </span>
+                      {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Qty & Sale Rate */}
@@ -1812,9 +2469,12 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                 disabled={locked || !selectedItem}
                 onKeyDown={(e) => {
                   blockNonPositiveNumericKeys(e, true);
-                  if (e.key === "Enter") {
+                  if (e.key === "Tab" && !e.shiftKey) {
                     e.preventDefault();
-                    handleAddLine();
+                    focusField("rate");
+                  } else if (e.key === "Enter") {
+                    e.preventDefault();
+                    focusField("rate");
                   }
                 }}
                 onChange={(e) =>
@@ -1826,9 +2486,20 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
             </div>
 
             <div className="flex flex-col gap-1 min-w-0">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 text-center truncate">
-                Rate/{activeSellingOption.label}
-              </span>
+              <div className="flex items-center justify-center gap-1 min-w-0">
+                <span
+                  className={`text-[10px] font-bold uppercase tracking-wider text-center truncate ${
+                    isRateBelowOrEqualCost ? "text-rose-400" : "text-slate-400"
+                  }`}
+                >
+                  Rate/{activeSellingOption.label}
+                </span>
+                {isRateBelowOrEqualCost && (
+                  <span className="rounded bg-rose-500/20 border border-rose-500/45 px-1 text-[8px] font-bold uppercase text-rose-300 shrink-0">
+                    Below Cost!
+                  </span>
+                )}
+              </div>
               <input
                 ref={rateInputRef}
                 type="number"
@@ -1850,7 +2521,11 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                   setRateInput(sanitizeNonNegativeInput(e.target.value, true))
                 }
                 className={NUMERIC_INPUT_CLASS}
-                style={getFieldSurfaceStyle()}
+                style={
+                  isRateBelowOrEqualCost
+                    ? getDangerFieldSurfaceStyle()
+                    : getFieldSurfaceStyle()
+                }
               />
             </div>
           </div>
@@ -1914,8 +2589,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         </div>
       </div>
 
-      {/* Main Workspace: Line Items Table (Left/Main) + ERP Customer 60D Ledger (Right) */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-2">
+      {/* Main Workspace: Line Items Table + ERP Customer 60D Ledger */}
+      <div className="relative z-10 flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-2">
         <div
           style={getPanelStyle()}
           className="lg:col-span-8 min-h-0 flex flex-col overflow-hidden shadow-lg"
@@ -2106,10 +2781,14 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
                           onClick={() => {
                             setRateInput(String(entry.unitPrice));
                             const matchedMode = normalizePackUnitMode(
-                              entry.unit,
+                              entry.sellingMode ?? entry.unit,
                               selectedSellingMode
                             );
-                            setSelectedSellingMode(matchedMode);
+                            const validMode =
+                              sellingModeOptions.find(
+                                (opt) => opt.mode === matchedMode
+                              )?.mode || selectedSellingMode;
+                            setSelectedSellingMode(validMode);
                             focusField("rate");
                           }}
                           title={`Apply rate ${currencySymbol} ${entry.unitPrice.toLocaleString()}`}
@@ -2151,14 +2830,15 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
       {/* Bottom Summary & Save/Print Dock */}
       <div
         style={getPanelStyle()}
-        className="px-2.5 py-2 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-2 shrink-0 shadow-lg"
+        className="relative z-10 px-2.5 py-2 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-2 shrink-0 shadow-lg"
       >
-        {/* Full-Width Equal Summary Cards */}
         <div
           className={`flex-1 grid grid-cols-2 sm:grid-cols-3 ${
-            paymentMode === "creditAccount" && totals.balanceDue > 0
-              ? "lg:grid-cols-6"
-              : "lg:grid-cols-5"
+            summaryChipCount >= 7
+              ? "lg:grid-cols-7"
+              : summaryChipCount === 6
+                ? "lg:grid-cols-6"
+                : "lg:grid-cols-5"
           } gap-2 min-w-0`}
         >
           {/* All-Time Billed Card */}
@@ -2192,6 +2872,21 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
               {currencySymbol} {totals.subTotal.toLocaleString()}
             </span>
           </div>
+
+          {/* Dynamic Tax Card */}
+          {hasTaxChip && (
+            <div
+              style={getChipStyle()}
+              className="h-9 px-3 flex flex-col justify-center min-w-0 border-sky-400/35"
+            >
+              <span className="text-[9px] font-bold uppercase tracking-wider text-sky-300 leading-none truncate">
+                Tax
+              </span>
+              <span className="font-mono text-xs font-bold tabular-nums text-sky-200 leading-tight mt-0.5 truncate">
+                +{currencySymbol} {totalTaxAmount.toLocaleString()}
+              </span>
+            </div>
+          )}
 
           {/* Ledger Due Card */}
           <div
@@ -2230,8 +2925,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
             </span>
           </div>
 
-          {/* Credit Due / Paid Card (when creditAccount has balance due) */}
-          {paymentMode === "creditAccount" && totals.balanceDue > 0 && (
+          {/* Credit Due / Paid Card */}
+          {hasCreditDueChip && (
             <div
               style={getChipStyle()}
               className="h-9 px-3 flex flex-col justify-center min-w-0 border-amber-400/35"

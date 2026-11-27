@@ -182,7 +182,10 @@ export const SelectInput: React.FC<SelectInputProps> = ({
 
   return (
     <FieldWrapper label={label} compactLabel={compactLabel}>
-      <div ref={containerRef} className="relative w-full min-w-0">
+      <div
+        ref={containerRef}
+        className={`relative w-full min-w-0 ${open ? "z-[9999]" : "z-20"}`}
+      >
         <button
           type="button"
           disabled={disabled}
@@ -190,7 +193,8 @@ export const SelectInput: React.FC<SelectInputProps> = ({
           aria-expanded={open}
           onMouseEnter={() => setButtonHovered(true)}
           onMouseLeave={() => setButtonHovered(false)}
-          onClick={() => {
+          onClick={(e) => {
+            e.stopPropagation();
             if (!disabled) setOpen((prev) => !prev);
           }}
           style={{
@@ -232,13 +236,14 @@ export const SelectInput: React.FC<SelectInputProps> = ({
           <div
             role="listbox"
             aria-label={ariaLabel || label || placeholder}
+            onMouseDown={(e) => e.stopPropagation()}
             style={{
               backgroundColor: "var(--sbt-card-bg)",
               borderColor: "var(--sbt-border)",
               borderRadius: "var(--sbt-input-radius)",
-              boxShadow: "0 10px 25px rgba(0, 0, 0, 0.28)",
+              boxShadow: "0 14px 30px rgba(0, 0, 0, 0.45)",
             }}
-            className="absolute left-0 right-0 top-[calc(100%+4px)] z-40 max-h-48 overflow-y-auto border p-1 space-y-0.5"
+            className="absolute left-0 right-0 top-[calc(100%+4px)] z-[9999] pointer-events-auto max-h-52 overflow-y-auto border p-1 space-y-0.5"
           >
             {options.length === 0 ? (
               <div
@@ -260,7 +265,10 @@ export const SelectInput: React.FC<SelectInputProps> = ({
                     aria-selected={isSelected}
                     onMouseEnter={() => setHoveredOptionValue(opt.value)}
                     onMouseLeave={() => setHoveredOptionValue(null)}
-                    onClick={() => handleSelect(opt.value)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSelect(opt.value);
+                    }}
                     style={{
                       backgroundColor: isSelected
                         ? "var(--sbt-primary)"
