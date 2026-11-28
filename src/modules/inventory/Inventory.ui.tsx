@@ -75,6 +75,7 @@ import {
   type InventoryStockFilterMode,
   loadInitialAuditLogs,
   MASTER_UNIT_OPTIONS,
+  type ReturnedOrderLineInput,
   sanitizeNonNegativeInput,
   saveAuditLogsToStorage,
   SORT_OPTIONS,
@@ -83,12 +84,26 @@ import {
   upsertInventoryItem,
 } from "./Inventory.logic";
 
+export interface ReturnedInvoiceOrderEventPayload {
+  invoice?: {
+    id?: string;
+    invoiceNumber?: string;
+    customerId?: string;
+    customerName?: string;
+  };
+  warehouseId?: string;
+  items: ReturnedOrderLineInput[];
+}
+
 interface InventoryUiProps {
   settings: ErpSettingsState;
   items?: InventoryItemRecord[];
   selectedWarehouseId?: string;
   onItemsChange?: (nextItems: InventoryItemRecord[]) => void;
   onAuditLogsChange?: (nextLogs: InventoryAuditEntry[]) => void;
+  onReturnOrderAndDeleteInvoice?: (
+    payload: ReturnedInvoiceOrderEventPayload
+  ) => void;
 }
 
 interface InventoryTableRow {
@@ -141,12 +156,20 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     [onAuditLogsChange]
   );
 
-  const appendAuditLogs = (entries?: InventoryAuditEntry[]) => {
-    const merged = appendAuditLogEntries(auditLogs, entries);
-    if (merged !== auditLogs) {
-      persistAuditLogs(merged);
-    }
-  };
+  const appendAuditLogs = useCallback(
+    (entries?: InventoryAuditEntry[]) => {
+      if (!entries || entries.length === 0) return;
+      setAuditLogs((prev) => {
+        const merged = appendAuditLogEntries(prev, entries);
+        if (merged !== prev) {
+          onAuditLogsChange?.(merged);
+          saveAuditLogsToStorage(merged);
+        }
+        return merged;
+      });
+    },
+    [onAuditLogsChange]
+  );
 
   const items = externalItems ?? localItems;
   const locked = isPaidServiceLocked(settings);
@@ -173,6 +196,19 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     selectedWarehouseId && selectedWarehouseId !== "ALL"
       ? selectedWarehouseId
       : warehouseOptions[0]?.value || "wh-main";
+
+  const commitItems = useCallback(
+    (next: InventoryItemRecord[]) => {
+      setLocalItems(next);
+      onItemsChange?.(next);
+    },
+    [onItemsChange]
+  );
+
+  const [feedback, setFeedback] = useState<{
+    type: "error" | "success";
+    message: string;
+  } | null>(null);
 
   const [activeTab, setActiveTab] = useState<ActiveMainTab>("CATALOG");
   const [activeDrawer, setActiveDrawer] = useState<ActiveToolDrawer>("NONE");
@@ -238,11 +274,6 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   const [inspectedItemId, setInspectedItemId] = useState<string | null>(null);
   const [pendingDeleteItem, setPendingDeleteItem] =
     useState<InventoryItemRecord | null>(null);
-
-  const [feedback, setFeedback] = useState<{
-    type: "error" | "success";
-    message: string;
-  } | null>(null);
 
   const inspectedItem = useMemo(
     () => items.find((it) => it.id === inspectedItemId) || null,
@@ -317,11 +348,6 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     const timer = setTimeout(() => setFeedback(null), 3200);
     return () => clearTimeout(timer);
   }, [feedback]);
-
-  const commitItems = (next: InventoryItemRecord[]) => {
-    setLocalItems(next);
-    onItemsChange?.(next);
-  };
 
   const resetFormFields = useCallback(() => {
     setEditingItemId(undefined);

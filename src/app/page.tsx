@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Lock } from "lucide-react";
 import { TopNavbar } from "@/components/layout/TopNavbar.ui";
 import { NAV_TABS } from "@/components/layout/TopNavbar.logic";
@@ -16,11 +16,15 @@ import { DashboardUi } from "@/modules/dashboard/Dashboard.ui";
 import {
   getItemsFromSettings,
   InventoryItemRecord,
+  returnOrderStockFromInvoice,
 } from "@/modules/inventory/Inventory.logic";
 import { InventoryUi } from "@/modules/inventory/Inventory.ui";
 import { NewInvoiceUi } from "@/modules/new-invoice/NewInvoice.ui";
 import { SavedInvoiceRecord } from "@/modules/new-invoice/NewInvoice.logic";
-import { InvoiceHistoryUi } from "@/modules/invoice-history/InvoiceHistory.ui";
+import {
+  InvoiceHistoryUi,
+  type OrderReturnDeletePayload,
+} from "@/modules/invoice-history/InvoiceHistory.ui";
 import {
   loadPersistedInvoices,
   persistInvoices,
@@ -177,7 +181,7 @@ export default function HomePage() {
     };
   }, []);
 
-  const handleInventoryChange = (nextItems: InventoryItemRecord[]) => {
+  const handleInventoryChange = useCallback((nextItems: InventoryItemRecord[]) => {
     setInventoryItems(nextItems);
     if (typeof window !== "undefined") {
       try {
@@ -189,12 +193,39 @@ export default function HomePage() {
         // ignore storage quota errors
       }
     }
-  };
+  }, []);
 
-  const handleInvoicesChange = (nextInvoices: SavedInvoiceRecord[]) => {
+  const handleInvoicesChange = useCallback((nextInvoices: SavedInvoiceRecord[]) => {
     setInvoices(nextInvoices);
     persistInvoices(nextInvoices);
-  };
+  }, []);
+
+  const handleReturnOrderAndDeleteInvoice = useCallback(
+    (payload: OrderReturnDeletePayload) => {
+      const fallbackWhId =
+        selectedWarehouseId && selectedWarehouseId !== "ALL"
+          ? selectedWarehouseId
+          : settings.warehouses?.[0]?.id || MAIN_WAREHOUSE_ID;
+
+      const res = returnOrderStockFromInvoice(
+        settings,
+        inventoryItems,
+        {
+          invoiceNumber: payload?.invoice?.invoiceNumber,
+          warehouseId: payload?.warehouseId,
+          items: payload?.items ?? [],
+        },
+        fallbackWhId
+      );
+
+      if (!res.ok || !res.nextItems) {
+        return;
+      }
+
+      handleInventoryChange(res.nextItems);
+    },
+    [settings, inventoryItems, selectedWarehouseId, handleInventoryChange]
+  );
 
   const handleInvoiceCreated = (invoice: SavedInvoiceRecord) => {
     setInvoices((prev) => {
@@ -446,6 +477,7 @@ export default function HomePage() {
               invoices={invoices}
               selectedWarehouseId={selectedWarehouseId}
               onInvoicesChange={handleInvoicesChange}
+              onReturnOrderAndDeleteInvoice={handleReturnOrderAndDeleteInvoice}
             />
           </div>
         ) : activeTab === "customer-ledger" ? (

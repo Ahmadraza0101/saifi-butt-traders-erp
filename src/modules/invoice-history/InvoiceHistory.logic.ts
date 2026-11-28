@@ -1,5 +1,10 @@
 import { PaymentModeKey } from "@/types/erp.types";
-import { SavedInvoiceRecord } from "@/modules/new-invoice/NewInvoice.logic";
+import {
+  buildThermalReceiptData,
+  print80mmReceipt,
+  SavedInvoiceRecord,
+  syncHostPrintReceiptStage,
+} from "@/modules/new-invoice/NewInvoice.logic";
 
 export type InvoiceHistorySortKey =
   | "date_desc"
@@ -7,6 +12,82 @@ export type InvoiceHistorySortKey =
   | "amount_desc"
   | "amount_asc"
   | "invoice_desc";
+
+export type DateRangeFilter = "ALL" | "TODAY" | "LAST_7_DAYS" | "LAST_30_DAYS";
+export type SortField = "DATE" | "TOTAL" | "DUE" | "PROFIT";
+export type SortDirection = "ASC" | "DESC";
+
+export interface ReturnedOrderStockItem {
+  itemId?: string;
+  productId?: string;
+  name: string;
+  urduName?: string;
+  unit?: string;
+  qty: number;
+  packMultiplier: number;
+  returnUnits: number;
+}
+
+export interface OrderReturnDeletePayload {
+  invoice: SavedInvoiceRecord;
+  warehouseId: string;
+  items: ReturnedOrderStockItem[];
+}
+
+export interface IndexedInvoice {
+  record: SavedInvoiceRecord;
+  id: string;
+  warehouseId: string;
+  customerName: string;
+  customerPhone: string;
+  customerKey: string;
+  isNamedCustomer: boolean;
+  timeMs: number;
+  paymentMode: string;
+  searchBlob: string;
+  itemNamesLower: string[];
+  grandTotal: number;
+  paidAmount: number;
+  dueAmount: number;
+  itemsCount: number;
+  qtySold: number;
+  taxAndCharges: number;
+  profit: number;
+}
+
+export interface SavedInvoiceSuggestion {
+  key: string;
+  customerName: string;
+  customerPhone: string;
+  matchedItemLabel?: string;
+  invoiceCount: number;
+  totalAmount: number;
+}
+
+export interface CustomerDetailStat {
+  key: string;
+  customerName: string;
+  customerPhone: string;
+  invoiceCount: number;
+  totalAmount: number;
+  totalPaid: number;
+  totalProfit: number;
+  totalItems: number;
+  totalQty: number;
+  totalDue: number;
+  marginPct: number;
+  lastTimeMs: number;
+  sampleItemNamesLower: string[];
+}
+
+export interface HistoryKpiSummary {
+  billedAmount: number;
+  realizedProfit: number;
+  invoiceCount: number;
+  itemsSold: number;
+  qtySold: number;
+  taxAndCharges: number;
+}
 
 export interface InvoiceHistoryFilters {
   search: string;
@@ -27,6 +108,13 @@ export interface InvoiceHistorySummary {
 
 export const INVOICES_STORAGE_KEY = "sbt_erp_invoices_v1";
 
+function asRecord(value: unknown): Record<string, unknown> {
+  if (value && typeof value === "object") {
+    return value as Record<string, unknown>;
+  }
+  return {};
+}
+
 function roundMoney(val: unknown): number {
   const num = Number(val ?? 0);
   if (!Number.isFinite(num)) return 0;
@@ -39,6 +127,11 @@ function roundQty(val: unknown): number {
   return Math.round(num * 10000) / 10000;
 }
 
+export function round2(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(n * 100) / 100;
+}
+
 export function formatHistoryCleanNumber(value: unknown): string {
   const num = Number(value ?? 0);
   if (!Number.isFinite(num)) return "0";
@@ -47,17 +140,18 @@ export function formatHistoryCleanNumber(value: unknown): string {
 }
 
 export function resolveInvoiceNetAmount(inv: SavedInvoiceRecord): number {
-  const rec = inv as SavedInvoiceRecord & Record<string, unknown>;
+  const rec = asRecord(inv);
+  const totalsObj = asRecord(inv?.totals);
   const currentBill = Number(
-    inv?.totals?.currentInvoiceTotal ?? rec.newInvoiceAmount ?? NaN
+    totalsObj.currentInvoiceTotal ?? rec.newInvoiceAmount ?? NaN
   );
   if (Number.isFinite(currentBill) && currentBill >= 0) {
     return roundMoney(currentBill);
   }
 
-  const grandTotal = Number(inv?.totals?.grandTotal ?? 0);
+  const grandTotal = Number(totalsObj.grandTotal ?? 0);
   const prevBal = Number(
-    inv?.totals?.previousBalance ?? rec.previousBalance ?? 0
+    totalsObj.previousBalance ?? rec.previousBalance ?? 0
   );
   if (Number.isFinite(grandTotal) && grandTotal > 0) {
     return roundMoney(Math.max(0, grandTotal - Math.max(0, prevBal)));
@@ -69,9 +163,10 @@ export function resolveInvoiceNetAmount(inv: SavedInvoiceRecord): number {
 }
 
 export function resolveInvoiceBalanceDue(inv: SavedInvoiceRecord): number {
-  const rec = inv as SavedInvoiceRecord & Record<string, unknown>;
+  const rec = asRecord(inv);
+  const totalsObj = asRecord(inv?.totals);
   const rawDue =
-    inv?.totals?.balanceDue ??
+    totalsObj.balanceDue ??
     rec.balanceDue ??
     rec.newInvoiceBalanceDue ??
     0;
@@ -111,6 +206,524 @@ export function deleteInvoiceById(
   return (Array.isArray(invoices) ? invoices : []).filter(
     (inv) => inv.id !== invoiceId
   );
+}
+
+export function buildOrderReturnPayload(
+  inv: SavedInvoiceRecord
+): OrderReturnDeletePayload {
+  const items: ReturnedOrderStockItem[] = (inv.items || []).map((line) => {
+    const rawLine = asRecord(line);
+    const qty = Number(line.qty || 0);
+    const safeQty = Number.isFinite(qty) && qty > 0 ? qty : 0;
+    const multiplier = Number(
+      rawLine.packMultiplier ?? rawLine.unitMultiplier ?? rawLine.pcsPerUnit ?? 1
+    );
+    const safeMultiplier =
+      Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1;
+
+    return {
+      itemId:
+        typeof rawLine.itemId === "string"
+          ? rawLine.itemId
+          : typeof rawLine.inventoryItemId === "string"
+          ? rawLine.inventoryItemId
+          : undefined,
+      productId:
+        typeof rawLine.productId === "string" ? rawLine.productId : undefined,
+      name: String(line.name || ""),
+      urduName: typeof line.urduName === "string" ? line.urduName : undefined,
+      unit: typeof line.unit === "string" ? line.unit : "Pcs",
+      qty: round2(safeQty),
+      packMultiplier: safeMultiplier,
+      returnUnits: round2(safeQty * safeMultiplier),
+    };
+  });
+
+  return {
+    invoice: inv,
+    warehouseId: inv.warehouseId,
+    items,
+  };
+}
+
+export function extractGrandTotal(inv: SavedInvoiceRecord): number {
+  const rec = asRecord(inv);
+  const totalsObj = asRecord(inv.totals);
+  const grand = Number(
+    totalsObj.grandTotal ?? rec.grandTotal ?? rec.netTotal ?? rec.total ?? 0
+  );
+  return round2(Number.isFinite(grand) ? grand : 0);
+}
+
+export function extractPaidAmount(inv: SavedInvoiceRecord): number {
+  const rec = asRecord(inv);
+  const totalsObj = asRecord(inv.totals);
+  const paid = Number(
+    inv.paidAmount ?? totalsObj.paidAmount ?? rec.paidAmount ?? 0
+  );
+  return round2(Number.isFinite(paid) ? Math.max(0, paid) : 0);
+}
+
+export function extractDueAmount(inv: SavedInvoiceRecord): number {
+  const rec = asRecord(inv);
+  const totalsObj = asRecord(inv.totals);
+  const due = Number(
+    inv.balanceDue ?? totalsObj.balanceDue ?? rec.balanceDue ?? 0
+  );
+  return round2(Number.isFinite(due) ? Math.max(0, due) : 0);
+}
+
+export function extractTaxAndCharges(inv: SavedInvoiceRecord): number {
+  const totalsObj = asRecord(inv.totals);
+  const rec = asRecord(inv);
+  const tax = Number(
+    totalsObj.taxAmount ?? totalsObj.tax ?? rec.taxAmount ?? 0
+  );
+  const charges = Number(
+    totalsObj.deliveryCharges ??
+      totalsObj.extraCharges ??
+      totalsObj.charges ??
+      rec.deliveryCharges ??
+      0
+  );
+  return round2(
+    (Number.isFinite(tax) ? tax : 0) + (Number.isFinite(charges) ? charges : 0)
+  );
+}
+
+export function extractProfit(inv: SavedInvoiceRecord): number {
+  const rec = asRecord(inv);
+  const totalsObj = asRecord(inv.totals);
+  const directProfit = Number(
+    rec.totalProfit ??
+      rec.profitAmount ??
+      totalsObj.netProfit ??
+      totalsObj.profit ??
+      NaN
+  );
+  if (Number.isFinite(directProfit)) {
+    return round2(directProfit);
+  }
+
+  let sum = 0;
+  for (const line of inv.items || []) {
+    const l = asRecord(line);
+    const lineProfit = Number(l.lineProfit ?? l.profit ?? NaN);
+    if (Number.isFinite(lineProfit)) {
+      sum += lineProfit;
+      continue;
+    }
+
+    const qty = Number(line.qty || 0);
+    const rate = Number(line.unitPrice || 0);
+    const lineTotal = Number(line.lineTotal || qty * rate || 0);
+    const packMultiplier = Number(
+      l.packMultiplier ?? l.unitMultiplier ?? l.pcsPerUnit ?? 1
+    );
+    const subUnitCost = Number(l.subUnitCost ?? l.unitCost ?? NaN);
+    const fallbackCost = Number(l.costPrice ?? l.purchasePrice ?? NaN);
+
+    if (Number.isFinite(subUnitCost) && subUnitCost > 0) {
+      const effectiveCostPerLineUnit =
+        packMultiplier > 1 ? subUnitCost * packMultiplier : subUnitCost;
+      sum += lineTotal - qty * effectiveCostPerLineUnit;
+    } else if (Number.isFinite(fallbackCost) && fallbackCost > 0) {
+      sum += lineTotal - qty * fallbackCost;
+    }
+  }
+  return round2(sum);
+}
+
+export function isNamedCustomerValue(name?: string): boolean {
+  const clean = String(name || "")
+    .trim()
+    .toLowerCase();
+  if (!clean) return false;
+  return !(
+    clean === "walk-in" ||
+    clean === "walk in" ||
+    clean === "walk-in customer" ||
+    clean === "walk in customer" ||
+    clean === "cash customer"
+  );
+}
+
+export function normalizeCustomerKey(name?: string, phone?: string): string {
+  const cleanName = String(name || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+  const cleanPhone = String(phone || "")
+    .trim()
+    .replace(/[^0-9+]/g, "");
+  return cleanPhone ? `${cleanName}::${cleanPhone}` : cleanName;
+}
+
+export function getDateWindowStartMs(range: DateRangeFilter): number | null {
+  if (range === "ALL") return null;
+  const now = new Date();
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  ).getTime();
+
+  if (range === "TODAY") return startOfToday;
+  if (range === "LAST_7_DAYS") return startOfToday - 6 * 24 * 60 * 60 * 1000;
+  if (range === "LAST_30_DAYS") return startOfToday - 29 * 24 * 60 * 60 * 1000;
+  return null;
+}
+
+export function buildWarehouseNameMap(
+  warehouses?: Array<{ id: string; name?: string; code?: string }>
+): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const wh of warehouses || []) {
+    map[wh.id] = wh.name || wh.code || wh.id;
+  }
+  return map;
+}
+
+export function indexInvoices(invoices: SavedInvoiceRecord[]): IndexedInvoice[] {
+  return (Array.isArray(invoices) ? invoices : []).map((inv) => {
+    const customerName = String(inv.customerName || "").trim();
+    const customerPhone = String(inv.customerPhone || "").trim();
+    const invoiceNumber = String(inv.invoiceNumber || "").trim();
+    const named = isNamedCustomerValue(customerName);
+    const customerKey = named
+      ? normalizeCustomerKey(customerName, customerPhone)
+      : "";
+
+    let qtySum = 0;
+    const itemNamesLower: string[] = [];
+    const blobParts: string[] = [
+      customerName.toLowerCase(),
+      customerPhone.toLowerCase(),
+      invoiceNumber.toLowerCase(),
+    ];
+
+    for (const line of inv.items || []) {
+      const q = Number(line.qty || 0);
+      if (Number.isFinite(q)) qtySum += q;
+      const nameLow = String(line.name || "").toLowerCase();
+      const urduLow = String(line.urduName || "").toLowerCase();
+      if (nameLow) {
+        itemNamesLower.push(nameLow);
+        blobParts.push(nameLow);
+      }
+      if (urduLow) {
+        itemNamesLower.push(urduLow);
+        blobParts.push(urduLow);
+      }
+    }
+
+    const parsedDate = inv.dateIso ? new Date(inv.dateIso).getTime() : 0;
+    const timeMs = Number.isFinite(parsedDate) ? parsedDate : 0;
+
+    return {
+      record: inv,
+      id: inv.id,
+      warehouseId: inv.warehouseId,
+      customerName,
+      customerPhone,
+      customerKey,
+      isNamedCustomer: named,
+      timeMs,
+      paymentMode: String(inv.paymentMode || "").toUpperCase(),
+      searchBlob: blobParts.join(" "),
+      itemNamesLower,
+      grandTotal: extractGrandTotal(inv),
+      paidAmount: extractPaidAmount(inv),
+      dueAmount: extractDueAmount(inv),
+      itemsCount: (inv.items || []).length,
+      qtySold: round2(qtySum),
+      taxAndCharges: extractTaxAndCharges(inv),
+      profit: extractProfit(inv),
+    };
+  });
+}
+
+export function computeSavedCustomerStats(
+  indexedInvoices: IndexedInvoice[],
+  selectedWarehouseId: string
+): CustomerDetailStat[] {
+  const map = new Map<string, CustomerDetailStat>();
+
+  for (const item of indexedInvoices) {
+    if (
+      selectedWarehouseId &&
+      selectedWarehouseId !== "ALL" &&
+      item.warehouseId !== selectedWarehouseId
+    ) {
+      continue;
+    }
+    if (!item.isNamedCustomer || !item.customerKey) continue;
+
+    const existing = map.get(item.customerKey);
+    if (!existing) {
+      map.set(item.customerKey, {
+        key: item.customerKey,
+        customerName: item.customerName,
+        customerPhone: item.customerPhone,
+        invoiceCount: 1,
+        totalAmount: item.grandTotal,
+        totalPaid: item.paidAmount,
+        totalProfit: item.profit,
+        totalItems: item.itemsCount,
+        totalQty: item.qtySold,
+        totalDue: item.dueAmount,
+        marginPct: 0,
+        lastTimeMs: item.timeMs,
+        sampleItemNamesLower: item.itemNamesLower.slice(0, 12),
+      });
+    } else {
+      existing.invoiceCount += 1;
+      existing.totalAmount = round2(existing.totalAmount + item.grandTotal);
+      existing.totalPaid = round2(existing.totalPaid + item.paidAmount);
+      existing.totalProfit = round2(existing.totalProfit + item.profit);
+      existing.totalItems += item.itemsCount;
+      existing.totalQty = round2(existing.totalQty + item.qtySold);
+      existing.totalDue = round2(existing.totalDue + item.dueAmount);
+
+      if (!existing.customerPhone && item.customerPhone) {
+        existing.customerPhone = item.customerPhone;
+      }
+      if (item.timeMs >= existing.lastTimeMs) {
+        existing.lastTimeMs = item.timeMs;
+        existing.customerName = item.customerName;
+        if (item.customerPhone) existing.customerPhone = item.customerPhone;
+      }
+      if (existing.sampleItemNamesLower.length < 24) {
+        for (const n of item.itemNamesLower) {
+          if (!existing.sampleItemNamesLower.includes(n)) {
+            existing.sampleItemNamesLower.push(n);
+            if (existing.sampleItemNamesLower.length >= 24) break;
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(map.values()).map((entry) => ({
+    ...entry,
+    totalAmount: round2(entry.totalAmount),
+    totalPaid: round2(entry.totalPaid),
+    totalProfit: round2(entry.totalProfit),
+    totalQty: round2(entry.totalQty),
+    totalDue: round2(entry.totalDue),
+    marginPct:
+      entry.totalAmount > 0
+        ? round2((entry.totalProfit / entry.totalAmount) * 100)
+        : 0,
+  }));
+}
+
+export function buildSearchSuggestions(
+  savedCustomerStats: CustomerDetailStat[],
+  search: string,
+  limit: number = 8
+): SavedInvoiceSuggestion[] {
+  const q = search.trim().toLowerCase();
+  const out: SavedInvoiceSuggestion[] = [];
+
+  for (const stat of savedCustomerStats) {
+    if (out.length >= limit) break;
+    const nameHit =
+      !q ||
+      stat.customerName.toLowerCase().includes(q) ||
+      stat.customerPhone.toLowerCase().includes(q);
+    const itemHit =
+      q && !nameHit
+        ? stat.sampleItemNamesLower.find((n) => n.includes(q))
+        : undefined;
+
+    if (!nameHit && !itemHit) continue;
+
+    out.push({
+      key: stat.key,
+      customerName: stat.customerName,
+      customerPhone: stat.customerPhone,
+      matchedItemLabel: itemHit,
+      invoiceCount: stat.invoiceCount,
+      totalAmount: stat.totalAmount,
+    });
+  }
+
+  return out;
+}
+
+export function resolveActiveCustomerDetail(
+  savedCustomerStats: CustomerDetailStat[],
+  selectedCustomerKey: string,
+  search: string
+): CustomerDetailStat | null {
+  if (selectedCustomerKey !== "ALL") {
+    return (
+      savedCustomerStats.find((c) => c.key === selectedCustomerKey) || null
+    );
+  }
+
+  const q = search.trim().toLowerCase();
+  if (!q) return null;
+
+  let match: CustomerDetailStat | null = null;
+  let matchCount = 0;
+  for (const c of savedCustomerStats) {
+    if (
+      c.customerName.toLowerCase().includes(q) ||
+      c.customerPhone.toLowerCase().includes(q)
+    ) {
+      match = c;
+      matchCount += 1;
+      if (matchCount > 1) return null;
+    }
+  }
+  return match;
+}
+
+export function filterAndSortIndexedInvoices(params: {
+  indexedInvoices: IndexedInvoice[];
+  search: string;
+  paymentModeFilter: "ALL" | PaymentModeKey;
+  selectedWarehouseId: string;
+  dateRangeFilter: DateRangeFilter;
+  selectedCustomerKey: string;
+  sortField: SortField;
+  sortDirection: SortDirection;
+}): IndexedInvoice[] {
+  const {
+    indexedInvoices,
+    search,
+    paymentModeFilter,
+    selectedWarehouseId,
+    dateRangeFilter,
+    selectedCustomerKey,
+    sortField,
+    sortDirection,
+  } = params;
+
+  const q = search.trim().toLowerCase();
+  const minDateMs = getDateWindowStartMs(dateRangeFilter);
+  const modeUpper =
+    paymentModeFilter === "ALL" ? "ALL" : paymentModeFilter.toUpperCase();
+
+  const matched: IndexedInvoice[] = [];
+  for (const item of indexedInvoices) {
+    if (
+      selectedWarehouseId &&
+      selectedWarehouseId !== "ALL" &&
+      item.warehouseId !== selectedWarehouseId
+    ) {
+      continue;
+    }
+    if (modeUpper !== "ALL" && item.paymentMode !== modeUpper) {
+      continue;
+    }
+    if (minDateMs !== null && item.timeMs < minDateMs) {
+      continue;
+    }
+    if (selectedCustomerKey !== "ALL") {
+      if (!item.isNamedCustomer || item.customerKey !== selectedCustomerKey) {
+        continue;
+      }
+    }
+    if (q && !item.searchBlob.includes(q)) {
+      continue;
+    }
+    matched.push(item);
+  }
+
+  const dirMultiplier = sortDirection === "ASC" ? 1 : -1;
+  matched.sort((a, b) => {
+    if (sortField === "TOTAL") {
+      return (a.grandTotal - b.grandTotal) * dirMultiplier;
+    }
+    if (sortField === "DUE") {
+      return (a.dueAmount - b.dueAmount) * dirMultiplier;
+    }
+    if (sortField === "PROFIT") {
+      return (a.profit - b.profit) * dirMultiplier;
+    }
+    return (a.timeMs - b.timeMs) * dirMultiplier;
+  });
+
+  return matched;
+}
+
+export function paginateIndexedInvoices(
+  list: IndexedInvoice[],
+  page: number,
+  pageSize: number
+): IndexedInvoice[] {
+  const safeSize = Math.max(1, pageSize);
+  const startIdx = (Math.max(1, page) - 1) * safeSize;
+  return list.slice(startIdx, startIdx + safeSize);
+}
+
+export function computeHistoryKpiSummary(
+  filteredIndexedInvoices: IndexedInvoice[]
+): HistoryKpiSummary {
+  let billedAmount = 0;
+  let realizedProfit = 0;
+  let itemsSold = 0;
+  let qtySold = 0;
+  let taxAndCharges = 0;
+
+  for (const item of filteredIndexedInvoices) {
+    billedAmount += item.grandTotal;
+    realizedProfit += item.profit;
+    itemsSold += item.itemsCount;
+    qtySold += item.qtySold;
+    taxAndCharges += item.taxAndCharges;
+  }
+
+  return {
+    billedAmount: round2(billedAmount),
+    realizedProfit: round2(realizedProfit),
+    invoiceCount: filteredIndexedInvoices.length,
+    itemsSold,
+    qtySold: round2(qtySold),
+    taxAndCharges: round2(taxAndCharges),
+  };
+}
+
+export function executeOrderReturnDispatch(
+  payload: OrderReturnDeletePayload,
+  onReturnOrderAndDeleteInvoice?: (
+    payload: OrderReturnDeletePayload
+  ) => void | Promise<void>
+): void | Promise<void> {
+  if (onReturnOrderAndDeleteInvoice) {
+    return onReturnOrderAndDeleteInvoice(payload);
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent<OrderReturnDeletePayload>("sbt:invoice-order-returned", {
+        detail: payload,
+      })
+    );
+  }
+}
+
+export function syncInvoicePrintStage(
+  invoice: SavedInvoiceRecord | null,
+  settings: Parameters<typeof buildThermalReceiptData>[0]["settings"]
+): void {
+  if (!invoice) {
+    syncHostPrintReceiptStage(null);
+    return;
+  }
+  const receiptData = buildThermalReceiptData({ invoice, settings });
+  syncHostPrintReceiptStage(receiptData);
+}
+
+export function triggerThermalInvoicePrint(
+  invoice: SavedInvoiceRecord,
+  settings: Parameters<typeof buildThermalReceiptData>[0]["settings"]
+): boolean {
+  const receiptData = buildThermalReceiptData({ invoice, settings });
+  syncHostPrintReceiptStage(receiptData);
+  return print80mmReceipt(receiptData);
 }
 
 function parseDayStartMs(dateStr?: string): number | null {

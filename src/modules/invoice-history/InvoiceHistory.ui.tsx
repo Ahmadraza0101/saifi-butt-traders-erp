@@ -1,14 +1,20 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
-  Award,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Calendar,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Coins,
   Eye,
   FileText,
   Filter,
+  Hash,
   Lock,
   Package,
   Printer,
@@ -22,91 +28,77 @@ import {
 } from "lucide-react";
 import { ActionButton, ModalDialog, SelectInput } from "@/components/ui";
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
-import { SavedInvoiceRecord } from "@/modules/new-invoice/NewInvoice.logic";
+import {
+  getAvailablePaymentModes,
+  SavedInvoiceRecord,
+} from "@/modules/new-invoice/NewInvoice.logic";
 import { ErpSettingsState, PaymentModeKey } from "@/types/erp.types";
 import {
-  calculateInvoiceHistorySummary,
+  buildOrderReturnPayload,
+  buildSearchSuggestions,
+  buildWarehouseNameMap,
+  computeHistoryKpiSummary,
+  computeSavedCustomerStats,
+  DateRangeFilter,
   deleteInvoiceById,
-  filterInvoices,
+  executeOrderReturnDispatch,
+  extractDueAmount,
+  extractGrandTotal,
+  extractPaidAmount,
+  filterAndSortIndexedInvoices,
   formatInvoiceDate,
   formatPaymentModeLabel,
+  IndexedInvoice,
+  indexInvoices,
   loadPersistedInvoices,
+  OrderReturnDeletePayload,
+  paginateIndexedInvoices,
   persistInvoices,
+  resolveActiveCustomerDetail,
+  ReturnedOrderStockItem,
+  SavedInvoiceSuggestion,
+  SortDirection,
+  SortField,
+  syncInvoicePrintStage,
+  triggerThermalInvoicePrint,
 } from "./InvoiceHistory.logic";
+
+export type { OrderReturnDeletePayload, ReturnedOrderStockItem };
 
 interface InvoiceHistoryUiProps {
   settings: ErpSettingsState;
   invoices?: SavedInvoiceRecord[];
   selectedWarehouseId?: string;
   onInvoicesChange?: (nextInvoices: SavedInvoiceRecord[]) => void;
+  onReturnOrderAndDeleteInvoice?: (
+    payload: OrderReturnDeletePayload
+  ) => void | Promise<void>;
 }
 
-interface CustomerProfitStat {
-  key: string;
-  customerName: string;
-  customerPhone: string;
-  invoiceCount: number;
-  totalAmount: number;
-  totalProfit: number;
-  totalUnits: number;
-  marginPct: number;
-  lastInvoiceIso: string;
+function getPanelStyle(): React.CSSProperties {
+  return {
+    background:
+      "linear-gradient(180deg, rgba(15, 23, 42, 0.96) 0%, rgba(10, 16, 30, 0.98) 100%)",
+    border: "1px solid rgba(56, 189, 248, 0.18)",
+    borderRadius: "12px",
+  };
 }
 
-const SURFACE_STYLE: React.CSSProperties = {
-  backgroundColor: "var(--sbt-card-bg)",
-  border: "1px solid var(--sbt-border)",
-  borderRadius: "var(--sbt-card-radius)",
-};
-
-const TAG_STYLE: React.CSSProperties = {
-  backgroundColor: "var(--sbt-subtle-bg)",
-  border: "1px solid var(--sbt-border)",
-  borderRadius: "var(--sbt-input-radius)",
-};
-
-function round2(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.round(n * 100) / 100;
+function getChipStyle(): React.CSSProperties {
+  return {
+    backgroundColor: "rgba(15, 23, 42, 0.88)",
+    border: "1px solid rgba(148, 163, 184, 0.18)",
+    borderRadius: "8px",
+  };
 }
 
-function estimateInvoiceProfit(inv: SavedInvoiceRecord): number {
-  const rec = inv as SavedInvoiceRecord & Record<string, unknown>;
-  const directProfit = Number(
-    rec.totalProfit ?? rec.profitAmount ?? inv.totals?.netProfit ?? NaN
-  );
-  if (Number.isFinite(directProfit)) {
-    return round2(directProfit);
-  }
-
-  let sum = 0;
-  for (const line of inv.items || []) {
-    const l = line as unknown as Record<string, unknown>;
-    const lineProfit = Number(l.lineProfit ?? l.profit ?? NaN);
-    if (Number.isFinite(lineProfit)) {
-      sum += lineProfit;
-      continue;
-    }
-
-    const qty = Number(line.qty || 0);
-    const rate = Number(line.unitPrice || 0);
-    const lineTotal = Number(line.lineTotal || qty * rate || 0);
-    const costPerUnit = Number(
-      l.costPrice ?? l.subUnitCost ?? l.unitCost ?? l.purchasePrice ?? NaN
-    );
-    if (Number.isFinite(costPerUnit) && costPerUnit > 0) {
-      sum += lineTotal - qty * costPerUnit;
-    }
-  }
-  return round2(sum);
-}
-
-function buildCustomerKey(name?: string, phone?: string): string {
-  const cleanName = String(name || "Walk-in Customer")
-    .trim()
-    .toLowerCase();
-  const cleanPhone = String(phone || "").trim();
-  return `${cleanName}__${cleanPhone}`;
+function getInputStyle(): React.CSSProperties {
+  return {
+    backgroundColor: "#090f1d",
+    color: "#f1f5f9",
+    border: "1px solid rgba(148, 163, 184, 0.22)",
+    borderRadius: "8px",
+  };
 }
 
 export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
@@ -114,6 +106,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
   invoices: externalInvoices,
   selectedWarehouseId = "ALL",
   onInvoicesChange,
+  onReturnOrderAndDeleteInvoice,
 }) => {
   const [localInvoices, setLocalInvoices] = useState<SavedInvoiceRecord[]>(() =>
     externalInvoices && externalInvoices.length > 0
@@ -131,12 +124,29 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
   const locked = isPaidServiceLocked(settings);
   const currencySymbol = settings.billing?.currencySymbol || "Rs.";
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
+
+  const availablePaymentModes = useMemo(
+    () => getAvailablePaymentModes(settings),
+    [settings]
+  );
 
   const [search, setSearch] = useState<string>("");
+  const [isSearchDropdownOpen, setIsSearchDropdownOpen] =
+    useState<boolean>(false);
+  const [highlightedSuggestionIndex, setHighlightedSuggestionIndex] =
+    useState<number>(0);
   const [paymentModeFilter, setPaymentModeFilter] = useState<
     "ALL" | PaymentModeKey
   >("ALL");
+  const [dateRangeFilter, setDateRangeFilter] =
+    useState<DateRangeFilter>("ALL");
   const [selectedCustomerKey, setSelectedCustomerKey] = useState<string>("ALL");
+  const [sortField, setSortField] = useState<SortField>("DATE");
+  const [sortDirection, setSortDirection] = useState<SortDirection>("DESC");
+  const [pageSize, setPageSize] = useState<number>(50);
+  const [currentPage, setCurrentPage] = useState<number>(1);
   const [selectedRowId, setSelectedRowId] = useState<string | null>(null);
   const [previewInvoice, setPreviewInvoice] =
     useState<SavedInvoiceRecord | null>(null);
@@ -147,14 +157,96 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
     message: string;
   } | null>(null);
 
+  const hasActiveFilters =
+    Boolean(search.trim()) ||
+    paymentModeFilter !== "ALL" ||
+    dateRangeFilter !== "ALL" ||
+    selectedCustomerKey !== "ALL";
+
+  const hasCustomSort = sortField !== "DATE" || sortDirection !== "DESC";
+
+  const handleResetFilters = useCallback(() => {
+    setSearch("");
+    setPaymentModeFilter("ALL");
+    setDateRangeFilter("ALL");
+    setSelectedCustomerKey("ALL");
+    setCurrentPage(1);
+    setIsSearchDropdownOpen(false);
+  }, []);
+
+  const handleResetSort = useCallback(() => {
+    setSortField("DATE");
+    setSortDirection("DESC");
+    setCurrentPage(1);
+  }, []);
+
+  const handleToggleSort = useCallback((field: SortField) => {
+    setSortField((prevField) => {
+      if (prevField === field) {
+        setSortDirection((prevDir) => (prevDir === "DESC" ? "ASC" : "DESC"));
+        return prevField;
+      }
+      setSortDirection("DESC");
+      return field;
+    });
+    setCurrentPage(1);
+  }, []);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [
+    search,
+    paymentModeFilter,
+    dateRangeFilter,
+    selectedCustomerKey,
+    selectedWarehouseId,
+    pageSize,
+  ]);
+
   useEffect(() => {
     if (!feedback) return;
-    const timer = setTimeout(() => setFeedback(null), 3200);
+    const timer = setTimeout(() => setFeedback(null), 5000);
     return () => clearTimeout(timer);
   }, [feedback]);
 
   useEffect(() => {
+    if (!isSearchDropdownOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        searchBoxRef.current &&
+        !searchBoxRef.current.contains(event.target as Node)
+      ) {
+        setIsSearchDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, [isSearchDropdownOpen]);
+
+  const activePrintInvoice = useMemo(() => {
+    if (previewInvoice) return previewInvoice;
+    if (selectedRowId) {
+      return invoices.find((inv) => inv.id === selectedRowId) || null;
+    }
+    return null;
+  }, [previewInvoice, selectedRowId, invoices]);
+
+  useEffect(() => {
+    syncInvoicePrintStage(activePrintInvoice, settings);
+    return () => {
+      syncInvoicePrintStage(null, settings);
+    };
+  }, [activePrintInvoice, settings]);
+
+  useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") {
+        if (activePrintInvoice) {
+          syncInvoicePrintStage(activePrintInvoice, settings);
+        }
+        return;
+      }
+
       if (locked) return;
       const target = e.target as HTMLElement | null;
       const isTypingField =
@@ -172,20 +264,40 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
       ) {
         e.preventDefault();
         searchInputRef.current?.focus();
+        return;
+      }
+
+      if (
+        e.key === "Escape" &&
+        !isTypingField &&
+        !previewInvoice &&
+        !pendingDeleteInvoice &&
+        (hasActiveFilters || hasCustomSort)
+      ) {
+        e.preventDefault();
+        handleResetFilters();
+        handleResetSort();
       }
     };
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [locked, previewInvoice, pendingDeleteInvoice]);
+  }, [
+    locked,
+    previewInvoice,
+    pendingDeleteInvoice,
+    hasActiveFilters,
+    hasCustomSort,
+    handleResetFilters,
+    handleResetSort,
+    activePrintInvoice,
+    settings,
+  ]);
 
-  const warehouseNameMap = useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const wh of settings.warehouses || []) {
-      map[wh.id] = wh.name || wh.code || wh.id;
-    }
-    return map;
-  }, [settings.warehouses]);
+  const warehouseNameMap = useMemo(
+    () => buildWarehouseNameMap(settings.warehouses),
+    [settings.warehouses]
+  );
 
   const commitInvoices = (next: SavedInvoiceRecord[]) => {
     if (!externalInvoices) {
@@ -195,138 +307,90 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
     onInvoicesChange?.(next);
   };
 
-  const customerLeaderboard = useMemo<CustomerProfitStat[]>(() => {
-    const scoped =
-      selectedWarehouseId && selectedWarehouseId !== "ALL"
-        ? invoices.filter((inv) => inv.warehouseId === selectedWarehouseId)
-        : invoices;
-
-    const map = new Map<string, CustomerProfitStat>();
-
-    for (const inv of scoped) {
-      const name = (inv.customerName || "Walk-in Customer").trim();
-      const phone = (inv.customerPhone || "").trim();
-      const key = buildCustomerKey(name, phone);
-      const amount = Number(inv.totals?.grandTotal || 0);
-      const profit = estimateInvoiceProfit(inv);
-      const units = (inv.items || []).reduce(
-        (acc, line) => acc + Number(line.qty || 0),
-        0
-      );
-
-      const existing = map.get(key);
-      if (!existing) {
-        map.set(key, {
-          key,
-          customerName: name,
-          customerPhone: phone,
-          invoiceCount: 1,
-          totalAmount: round2(amount),
-          totalProfit: round2(profit),
-          totalUnits: round2(units),
-          marginPct: 0,
-          lastInvoiceIso: inv.dateIso || "",
-        });
-      } else {
-        existing.invoiceCount += 1;
-        existing.totalAmount = round2(existing.totalAmount + amount);
-        existing.totalProfit = round2(existing.totalProfit + profit);
-        existing.totalUnits = round2(existing.totalUnits + units);
-        if (
-          inv.dateIso &&
-          (!existing.lastInvoiceIso ||
-            new Date(inv.dateIso).getTime() >
-              new Date(existing.lastInvoiceIso).getTime())
-        ) {
-          existing.lastInvoiceIso = inv.dateIso;
-        }
-      }
-    }
-
-    return Array.from(map.values())
-      .map((entry) => ({
-        ...entry,
-        marginPct:
-          entry.totalAmount > 0
-            ? round2((entry.totalProfit / entry.totalAmount) * 100)
-            : 0,
-      }))
-      .sort((a, b) => {
-        if (b.totalProfit !== a.totalProfit) return b.totalProfit - a.totalProfit;
-        return b.totalAmount - a.totalAmount;
-      });
-  }, [invoices, selectedWarehouseId]);
-
-  const activeCustomerStat = useMemo(() => {
-    if (selectedCustomerKey !== "ALL") {
-      return (
-        customerLeaderboard.find((c) => c.key === selectedCustomerKey) || null
-      );
-    }
-
-    const q = search.trim().toLowerCase();
-    if (!q) return null;
-
-    const matches = customerLeaderboard.filter(
-      (c) =>
-        c.customerName.toLowerCase().includes(q) ||
-        c.customerPhone.toLowerCase().includes(q)
-    );
-    return matches.length === 1 ? matches[0] : null;
-  }, [customerLeaderboard, selectedCustomerKey, search]);
-
-  const filteredInvoices = useMemo(() => {
-    const base = filterInvoices(invoices, {
-      search,
-      paymentMode: paymentModeFilter,
-      warehouseId: selectedWarehouseId,
-    });
-
-    if (selectedCustomerKey === "ALL") return base;
-
-    return base.filter((inv) => {
-      const k = buildCustomerKey(inv.customerName, inv.customerPhone);
-      return k === selectedCustomerKey;
-    });
-  }, [
-    invoices,
-    search,
-    paymentModeFilter,
-    selectedWarehouseId,
-    selectedCustomerKey,
-  ]);
-
-  const summary = useMemo(
-    () => calculateInvoiceHistorySummary(filteredInvoices),
-    [filteredInvoices]
+  const indexedInvoices = useMemo<IndexedInvoice[]>(
+    () => indexInvoices(invoices),
+    [invoices]
   );
 
-  const totalFilteredProfit = useMemo(
+  const savedCustomerStats = useMemo(
+    () => computeSavedCustomerStats(indexedInvoices, selectedWarehouseId),
+    [indexedInvoices, selectedWarehouseId]
+  );
+
+  const searchSuggestions = useMemo(
+    () => buildSearchSuggestions(savedCustomerStats, search, 8),
+    [savedCustomerStats, search]
+  );
+
+  useEffect(() => {
+    setHighlightedSuggestionIndex(0);
+  }, [searchSuggestions.length, search]);
+
+  const activeCustomerDetail = useMemo(
     () =>
-      round2(
-        filteredInvoices.reduce((acc, inv) => acc + estimateInvoiceProfit(inv), 0)
+      resolveActiveCustomerDetail(
+        savedCustomerStats,
+        selectedCustomerKey,
+        search
       ),
-    [filteredInvoices]
+    [savedCustomerStats, selectedCustomerKey, search]
   );
 
-  const hasActiveFilters =
-    Boolean(search.trim()) ||
-    paymentModeFilter !== "ALL" ||
-    selectedCustomerKey !== "ALL";
+  const filteredIndexedInvoices = useMemo<IndexedInvoice[]>(
+    () =>
+      filterAndSortIndexedInvoices({
+        indexedInvoices,
+        search,
+        paymentModeFilter,
+        selectedWarehouseId,
+        dateRangeFilter,
+        selectedCustomerKey,
+        sortField,
+        sortDirection,
+      }),
+    [
+      indexedInvoices,
+      search,
+      paymentModeFilter,
+      selectedWarehouseId,
+      dateRangeFilter,
+      selectedCustomerKey,
+      sortField,
+      sortDirection,
+    ]
+  );
 
-  const handleResetFilters = () => {
-    setSearch("");
-    setPaymentModeFilter("ALL");
-    setSelectedCustomerKey("ALL");
-    searchInputRef.current?.focus();
-  };
+  const totalPages = Math.max(
+    1,
+    Math.ceil(filteredIndexedInvoices.length / pageSize)
+  );
+  const safePage = Math.min(currentPage, totalPages);
 
-  const handleSelectCustomer = (customer: CustomerProfitStat) => {
-    if (selectedCustomerKey === customer.key) {
-      setSelectedCustomerKey("ALL");
-    } else {
-      setSelectedCustomerKey(customer.key);
+  useEffect(() => {
+    if (currentPage !== safePage) {
+      setCurrentPage(safePage);
     }
+  }, [currentPage, safePage]);
+
+  const paginatedInvoices = useMemo<IndexedInvoice[]>(
+    () => paginateIndexedInvoices(filteredIndexedInvoices, safePage, pageSize),
+    [filteredIndexedInvoices, safePage, pageSize]
+  );
+
+  const kpiSummary = useMemo(
+    () => computeHistoryKpiSummary(filteredIndexedInvoices),
+    [filteredIndexedInvoices]
+  );
+
+  const pendingReturnPreview = useMemo(() => {
+    if (!pendingDeleteInvoice) return null;
+    return buildOrderReturnPayload(pendingDeleteInvoice);
+  }, [pendingDeleteInvoice]);
+
+  const handleSelectSuggestion = (item: SavedInvoiceSuggestion) => {
+    setSearch(item.customerName);
+    setSelectedCustomerKey(item.key);
+    setIsSearchDropdownOpen(false);
   };
 
   const blockIfLocked = (actionLabel: string) => {
@@ -340,13 +404,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
     return true;
   };
 
-  const handleConfirmDelete = () => {
-    if (!pendingDeleteInvoice) return;
-    if (blockIfLocked("delete invoices")) return;
-
-    const target = pendingDeleteInvoice;
-    const next = deleteInvoiceById(invoices, target.id);
-    commitInvoices(next);
+  const cleanupDeletedInvoiceUi = (target: SavedInvoiceRecord) => {
     if (previewInvoice?.id === target.id) {
       setPreviewInvoice(null);
     }
@@ -354,20 +412,52 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
       setSelectedRowId(null);
     }
     setPendingDeleteInvoice(null);
+  };
+
+  const handleConfirmDeleteOnly = () => {
+    if (!pendingDeleteInvoice) return;
+    if (blockIfLocked("delete invoices")) return;
+
+    const target = pendingDeleteInvoice;
+    const next = deleteInvoiceById(invoices, target.id);
+    commitInvoices(next);
+    cleanupDeletedInvoiceUi(target);
     setFeedback({
       type: "success",
-      message: `Invoice #${target.invoiceNumber} removed from history.`,
+      message: `Invoice #${target.invoiceNumber} removed from history (stock & previous balance unchanged).`,
     });
   };
 
-  const handlePrintInvoice = (inv: SavedInvoiceRecord) => {
+  const handleConfirmReturnStockAndDelete = async () => {
+    if (!pendingDeleteInvoice) return;
+    if (blockIfLocked("return order stock and delete invoices")) return;
+
+    const target = pendingDeleteInvoice;
+    const returnPayload = buildOrderReturnPayload(target);
+
+    await executeOrderReturnDispatch(
+      returnPayload,
+      onReturnOrderAndDeleteInvoice
+    );
+
+    const next = deleteInvoiceById(invoices, target.id);
+    commitInvoices(next);
+    cleanupDeletedInvoiceUi(target);
+    setFeedback({
+      type: "success",
+      message: `Invoice #${target.invoiceNumber} deleted & its ${returnPayload.items.length} item line(s) returned to stock.`,
+    });
+  };
+
+  const handlePrintThermalInvoice = (inv: SavedInvoiceRecord) => {
     if (blockIfLocked("print invoices")) return;
     setSelectedRowId(inv.id);
-    setPreviewInvoice(inv);
-    if (typeof window !== "undefined") {
-      setTimeout(() => {
-        window.print();
-      }, 120);
+    const opened = triggerThermalInvoicePrint(inv, settings);
+    if (!opened) {
+      setFeedback({
+        type: "error",
+        message: "80mm thermal print frame could not be opened.",
+      });
     }
   };
 
@@ -376,28 +466,53 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
       ? "All Warehouses"
       : warehouseNameMap[selectedWarehouseId] || selectedWarehouseId;
 
-  const topCustomer = customerLeaderboard[0] || null;
+  const renderSortIcon = (field: SortField) => {
+    if (sortField !== field) {
+      return <ArrowUpDown className="h-2.5 w-2.5 opacity-55 shrink-0" />;
+    }
+    return sortDirection === "ASC" ? (
+      <ArrowUp className="h-2.5 w-2.5 text-cyan-300 shrink-0" />
+    ) : (
+      <ArrowDown className="h-2.5 w-2.5 text-cyan-300 shrink-0" />
+    );
+  };
+
+  const rangeStart =
+    filteredIndexedInvoices.length === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const rangeEnd = Math.min(
+    safePage * pageSize,
+    filteredIndexedInvoices.length
+  );
 
   return (
-    <div
-      style={{
-        backgroundColor: "var(--sbt-page-bg)",
-        color: "var(--sbt-text-main)",
-      }}
-      className="h-full w-full flex flex-col gap-2.5 overflow-hidden select-none"
-    >
-      {/* Lock Banner */}
+    <div className="invoice-history-ui h-full w-full flex flex-col gap-2.5 overflow-visible text-slate-100 select-text">
+      <style jsx global>{`
+        .sbt-history-scroll {
+          scrollbar-width: thin;
+          scrollbar-color: rgba(56, 189, 248, 0.35) rgba(9, 15, 29, 0.7);
+        }
+        .sbt-history-scroll::-webkit-scrollbar {
+          width: 6px;
+          height: 6px;
+        }
+        .sbt-history-scroll::-webkit-scrollbar-track {
+          background: rgba(9, 15, 29, 0.75);
+          border-radius: 9999px;
+        }
+        .sbt-history-scroll::-webkit-scrollbar-thumb {
+          background: linear-gradient(
+            180deg,
+            rgba(34, 211, 238, 0.45) 0%,
+            rgba(16, 185, 129, 0.35) 100%
+          );
+          border-radius: 9999px;
+          border: 1px solid rgba(56, 189, 248, 0.25);
+        }
+      `}</style>
+
       {locked && (
-        <div
-          style={{
-            backgroundColor: "var(--sbt-card-bg)",
-            border: "1px solid var(--sbt-danger)",
-            color: "var(--sbt-danger)",
-            borderRadius: "var(--sbt-input-radius)",
-          }}
-          className="flex items-center gap-2 px-3 py-2 text-xs font-medium shrink-0"
-        >
-          <Lock className="h-4 w-4 shrink-0" />
+        <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 text-xs shrink-0">
+          <Lock className="h-3.5 w-3.5 shrink-0" />
           <span>
             {settings.paidService?.expiredBlockMessage ||
               "Subscription expired. Invoice history actions are locked until renewal."}
@@ -405,239 +520,264 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
         </div>
       )}
 
-      {/* Feedback Banner */}
       {feedback && (
         <div
-          style={{
-            backgroundColor: "var(--sbt-card-bg)",
-            border: `1px solid ${
-              feedback.type === "error"
-                ? "var(--sbt-danger)"
-                : "var(--sbt-primary)"
-            }`,
-            color:
-              feedback.type === "error"
-                ? "var(--sbt-danger)"
-                : "var(--sbt-text-main)",
-            borderRadius: "var(--sbt-input-radius)",
-          }}
-          className="flex items-center justify-between gap-2 px-3 py-2 text-xs font-medium shrink-0"
+          className={`flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border text-xs shrink-0 ${
+            feedback.type === "error"
+              ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
+              : "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+          }`}
         >
           <div className="flex items-center gap-2">
             {feedback.type === "error" ? (
-              <AlertCircle className="h-4 w-4 shrink-0" />
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
             ) : (
-              <CheckCircle2
-                style={{ color: "var(--sbt-primary)" }}
-                className="h-4 w-4 shrink-0"
-              />
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
             )}
-            <span>{feedback.message}</span>
+            <span className="font-semibold">{feedback.message}</span>
           </div>
           <button
             type="button"
             onClick={() => setFeedback(null)}
-            className="text-[11px] underline cursor-pointer"
+            className="text-[11px] font-medium underline cursor-pointer"
           >
             Dismiss
           </button>
         </div>
       )}
 
-      {/* Unified Workspace Shell: Header + Metrics + Filter Bar */}
-      <div style={SURFACE_STYLE} className="overflow-hidden shrink-0">
-        {/* Top Title & Quick Context Row */}
+      <div
+        style={getPanelStyle()}
+        className="relative z-20 overflow-visible shrink-0 shadow-lg"
+      >
+        <span className="absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-cyan-400 via-sky-500 to-emerald-400 rounded-t-xl" />
+
         <div
-          style={{ borderBottom: "1px solid var(--sbt-border)" }}
-          className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2"
+          style={{ borderBottom: "1px solid rgba(148, 163, 184, 0.14)" }}
+          className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 bg-slate-900/50 rounded-t-xl"
         >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <h1 className="text-sm font-bold tracking-tight truncate">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <span className="h-2 w-2 rounded-full bg-cyan-400 shrink-0" />
+            <h1 className="text-xs font-bold uppercase tracking-wider text-slate-100 truncate">
               Invoice History & Customer Profit
             </h1>
             <span
-              style={TAG_STYLE}
-              className="px-2 py-0.5 text-[10px] font-semibold"
+              style={getChipStyle()}
+              className="px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300 whitespace-nowrap"
             >
               {activeWarehouseLabel}
             </span>
-            {topCustomer && (
-              <button
-                type="button"
-                onClick={() => handleSelectCustomer(topCustomer)}
-                style={TAG_STYLE}
-                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[10px] font-semibold cursor-pointer hover:opacity-85"
-              >
-                <Award
-                  style={{ color: "var(--sbt-primary)" }}
-                  className="h-3 w-3 shrink-0"
-                />
-                <span>Top Profit: {topCustomer.customerName}</span>
-                <span
-                  style={{ color: "var(--sbt-primary)" }}
-                  className="font-bold tabular-nums"
-                >
-                  {currencySymbol} {topCustomer.totalProfit.toLocaleString()}
-                </span>
-              </button>
-            )}
           </div>
 
-          <div
-            style={{ color: "var(--sbt-text-muted)" }}
-            className="text-[11px] font-medium tabular-nums"
-          >
-            {filteredInvoices.length} of {invoices.length} invoices
+          <div className="flex items-center gap-2 flex-wrap">
+            {hasCustomSort && (
+              <button
+                type="button"
+                onClick={handleResetSort}
+                className="rounded-md bg-slate-800/90 border border-slate-700 px-2 py-0.5 font-mono text-[10px] text-slate-300 hover:text-white cursor-pointer whitespace-nowrap"
+              >
+                Sort: {sortField} {sortDirection === "ASC" ? "↑" : "↓"} · Reset
+              </button>
+            )}
+            <span className="rounded-md bg-cyan-500/15 border border-cyan-400/25 px-2 py-0.5 font-mono text-[10px] font-bold tabular-nums text-cyan-300 whitespace-nowrap">
+              {filteredIndexedInvoices.length} / {invoices.length} Invoices
+            </span>
           </div>
         </div>
 
-        {/* Clean Horizontal KPI Metrics Row */}
         <div
-          style={{ borderBottom: "1px solid var(--sbt-border)" }}
-          className="grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x"
+          style={{ borderBottom: "1px solid rgba(148, 163, 184, 0.14)" }}
+          className="p-2.5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2"
         >
           <div
-            style={{ borderColor: "var(--sbt-border)" }}
-            className="px-4 py-2.5 flex items-center justify-between gap-2"
+            style={getChipStyle()}
+            className="px-2.5 py-2 flex items-center justify-between gap-1.5 min-w-0"
           >
-            <div>
-              <div
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[10px] font-semibold uppercase tracking-wider"
-              >
+            <div className="min-w-0">
+              <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400 truncate">
                 Billed Amount
               </div>
-              <div className="mt-0.5 text-base font-bold tabular-nums">
-                {currencySymbol} {summary.totalSalesAmount.toLocaleString()}
+              <div className="mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums text-slate-100 truncate">
+                {currencySymbol} {kpiSummary.billedAmount.toLocaleString()}
               </div>
             </div>
-            <Coins
-              style={{ color: "var(--sbt-text-muted)" }}
-              className="h-4 w-4 shrink-0"
-            />
+            <Coins className="h-3.5 w-3.5 text-cyan-400/80 shrink-0" />
           </div>
 
           <div
-            style={{ borderColor: "var(--sbt-border)" }}
-            className="px-4 py-2.5 flex items-center justify-between gap-2"
+            className={`px-2.5 py-2 rounded-lg border flex items-center justify-between gap-1.5 min-w-0 ${
+              kpiSummary.realizedProfit >= 0
+                ? "bg-emerald-500/10 border-emerald-400/35"
+                : "bg-rose-500/12 border-rose-400/40"
+            }`}
           >
-            <div>
-              <div
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[10px] font-semibold uppercase tracking-wider"
-              >
+            <div className="min-w-0">
+              <div className="text-[9px] font-bold uppercase tracking-wider text-slate-300 truncate">
                 Realized Profit
               </div>
               <div
-                style={{
-                  color:
-                    totalFilteredProfit >= 0
-                      ? "var(--sbt-primary)"
-                      : "var(--sbt-danger)",
-                }}
-                className="mt-0.5 text-base font-bold tabular-nums"
+                className={`mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums truncate ${
+                  kpiSummary.realizedProfit >= 0
+                    ? "text-emerald-300"
+                    : "text-rose-300"
+                }`}
               >
-                {currencySymbol} {totalFilteredProfit.toLocaleString()}
+                {currencySymbol} {kpiSummary.realizedProfit.toLocaleString()}
               </div>
             </div>
             <TrendingUp
-              style={{ color: "var(--sbt-primary)" }}
-              className="h-4 w-4 shrink-0"
+              className={`h-3.5 w-3.5 shrink-0 ${
+                kpiSummary.realizedProfit >= 0
+                  ? "text-emerald-400"
+                  : "text-rose-400"
+              }`}
             />
           </div>
 
           <div
-            style={{ borderColor: "var(--sbt-border)" }}
-            className="px-4 py-2.5 flex items-center justify-between gap-2"
+            style={getChipStyle()}
+            className="px-2.5 py-2 flex items-center justify-between gap-1.5 min-w-0"
           >
-            <div>
-              <div
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[10px] font-semibold uppercase tracking-wider"
-              >
+            <div className="min-w-0">
+              <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400 truncate">
                 Invoices
               </div>
-              <div className="mt-0.5 text-base font-bold tabular-nums">
-                {summary.totalInvoices.toLocaleString()}
+              <div className="mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums text-cyan-300 truncate">
+                {kpiSummary.invoiceCount.toLocaleString()}
               </div>
             </div>
-            <ReceiptText
-              style={{ color: "var(--sbt-text-muted)" }}
-              className="h-4 w-4 shrink-0"
-            />
+            <ReceiptText className="h-3.5 w-3.5 text-sky-400/80 shrink-0" />
           </div>
 
           <div
-            style={{ borderColor: "var(--sbt-border)" }}
-            className="px-4 py-2.5 flex items-center justify-between gap-2"
+            style={getChipStyle()}
+            className="px-2.5 py-2 flex items-center justify-between gap-1.5 min-w-0"
           >
-            <div>
-              <div
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[10px] font-semibold uppercase tracking-wider"
-              >
-                Units Sold
+            <div className="min-w-0">
+              <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400 truncate">
+                Items Sold
               </div>
-              <div className="mt-0.5 text-base font-bold tabular-nums">
-                {summary.totalUnitsSold.toLocaleString()}
+              <div className="mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums text-cyan-300 truncate">
+                {kpiSummary.itemsSold.toLocaleString()}
               </div>
             </div>
-            <Package
-              style={{ color: "var(--sbt-text-muted)" }}
-              className="h-4 w-4 shrink-0"
-            />
+            <Hash className="h-3.5 w-3.5 text-cyan-400/80 shrink-0" />
           </div>
 
           <div
-            style={{ borderColor: "var(--sbt-border)" }}
-            className="col-span-2 lg:col-span-1 px-4 py-2.5 flex items-center justify-between gap-2"
+            style={getChipStyle()}
+            className="px-2.5 py-2 flex items-center justify-between gap-1.5 min-w-0"
           >
-            <div>
-              <div
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="text-[10px] font-semibold uppercase tracking-wider"
-              >
+            <div className="min-w-0">
+              <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400 truncate">
+                Qty Sold
+              </div>
+              <div className="mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums text-slate-100 truncate">
+                {kpiSummary.qtySold.toLocaleString()}
+              </div>
+            </div>
+            <Package className="h-3.5 w-3.5 text-amber-400/80 shrink-0" />
+          </div>
+
+          <div
+            style={getChipStyle()}
+            className="px-2.5 py-2 flex items-center justify-between gap-1.5 min-w-0"
+          >
+            <div className="min-w-0">
+              <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400 truncate">
                 Tax & Charges
               </div>
-              <div className="mt-0.5 text-base font-bold tabular-nums">
-                {currencySymbol} {summary.totalTaxAndCharges.toLocaleString()}
+              <div className="mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums text-slate-200 truncate">
+                {currencySymbol} {kpiSummary.taxAndCharges.toLocaleString()}
               </div>
             </div>
-            <FileText
-              style={{ color: "var(--sbt-text-muted)" }}
-              className="h-4 w-4 shrink-0"
-            />
+            <FileText className="h-3.5 w-3.5 text-slate-400 shrink-0" />
           </div>
         </div>
 
-        {/* Inline Search & Payment Filter Bar */}
-        <div className="px-4 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 min-w-0">
-            <div className="relative flex-1 min-w-[210px] max-w-md">
-              <Search
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-              />
+        <div className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 overflow-visible">
+          <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0 overflow-visible">
+            <div
+              ref={searchBoxRef}
+              className="relative flex-1 min-w-[220px] max-w-sm overflow-visible"
+            >
+              <Search className="h-3.5 w-3.5 text-slate-400 left-2.5 top-1/2 -translate-y-1/2 absolute pointer-events-none" />
               <input
                 ref={searchInputRef}
                 type="text"
-                aria-label="Search saved invoices or customer"
+                role="combobox"
+                aria-expanded={
+                  isSearchDropdownOpen && searchSuggestions.length > 0
+                }
+                aria-label="Search saved invoices, customer, or item"
                 placeholder="Search customer, phone, invoice #, or item..."
                 value={search}
                 disabled={locked}
-                onChange={(e) => setSearch(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape" && search) {
-                    setSearch("");
+                onFocus={() => setIsSearchDropdownOpen(true)}
+                onBlur={(e) => {
+                  const nextFocused = e.relatedTarget as Node | null;
+                  if (
+                    !nextFocused ||
+                    !searchBoxRef.current?.contains(nextFocused)
+                  ) {
+                    setIsSearchDropdownOpen(false);
                   }
                 }}
-                style={{
-                  backgroundColor: "var(--sbt-input-bg)",
-                  color: "var(--sbt-text-main)",
-                  border: "1px solid var(--sbt-border)",
-                  borderRadius: "var(--sbt-input-radius)",
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSearch(val);
+                  if (selectedCustomerKey !== "ALL") {
+                    setSelectedCustomerKey("ALL");
+                  }
+                  setIsSearchDropdownOpen(true);
                 }}
-                className="w-full h-8 pl-8 pr-8 text-xs outline-none disabled:opacity-50"
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowDown") {
+                    if (searchSuggestions.length === 0) return;
+                    e.preventDefault();
+                    if (!isSearchDropdownOpen) {
+                      setIsSearchDropdownOpen(true);
+                      return;
+                    }
+                    setHighlightedSuggestionIndex((prev) =>
+                      prev + 1 >= searchSuggestions.length ? 0 : prev + 1
+                    );
+                  } else if (e.key === "ArrowUp") {
+                    if (searchSuggestions.length === 0) return;
+                    e.preventDefault();
+                    if (!isSearchDropdownOpen) {
+                      setIsSearchDropdownOpen(true);
+                      return;
+                    }
+                    setHighlightedSuggestionIndex((prev) =>
+                      prev - 1 < 0 ? searchSuggestions.length - 1 : prev - 1
+                    );
+                  } else if (e.key === "Enter") {
+                    if (
+                      isSearchDropdownOpen &&
+                      searchSuggestions[highlightedSuggestionIndex]
+                    ) {
+                      e.preventDefault();
+                      handleSelectSuggestion(
+                        searchSuggestions[highlightedSuggestionIndex]
+                      );
+                    } else {
+                      setIsSearchDropdownOpen(false);
+                    }
+                  } else if (e.key === "Tab") {
+                    setIsSearchDropdownOpen(false);
+                  } else if (e.key === "Escape") {
+                    if (isSearchDropdownOpen) {
+                      setIsSearchDropdownOpen(false);
+                    } else if (search) {
+                      setSearch("");
+                    } else {
+                      e.currentTarget.blur();
+                    }
+                  }
+                }}
+                style={getInputStyle()}
+                className="w-full h-8 pl-8 pr-7 text-xs outline-none focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/25 disabled:opacity-50"
               />
               {search && (
                 <button
@@ -645,22 +785,88 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                   aria-label="Clear search"
                   onClick={() => {
                     setSearch("");
+                    setSelectedCustomerKey("ALL");
                     searchInputRef.current?.focus();
+                    setIsSearchDropdownOpen(true);
                   }}
-                  style={{ color: "var(--sbt-text-muted)" }}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+                  className="right-1.5 top-1/2 -translate-y-1/2 absolute p-0.5 rounded text-slate-400 hover:bg-white/[0.08] hover:text-white cursor-pointer"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-3 w-3" />
                 </button>
               )}
+
+              {isSearchDropdownOpen &&
+                !locked &&
+                searchSuggestions.length > 0 && (
+                  <div
+                    role="listbox"
+                    aria-label="Saved invoice suggestions"
+                    style={getPanelStyle()}
+                    className="sbt-history-scroll absolute top-full left-0 right-0 mt-1 max-h-52 overflow-auto z-50 p-1 space-y-0.5 shadow-2xl"
+                  >
+                    {searchSuggestions.map((item, idx) => {
+                      const isHighlighted = highlightedSuggestionIndex === idx;
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          role="option"
+                          aria-selected={isHighlighted}
+                          onMouseEnter={() =>
+                            setHighlightedSuggestionIndex(idx)
+                          }
+                          onClick={() => handleSelectSuggestion(item)}
+                          className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left text-xs cursor-pointer transition-colors ${
+                            isHighlighted
+                              ? "bg-slate-800/95 text-white border border-cyan-400/35"
+                              : "text-slate-200 hover:bg-slate-800/75"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold truncate text-slate-100">
+                              {item.customerName}
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-400 truncate">
+                              {item.customerPhone ||
+                                (item.matchedItemLabel
+                                  ? `Item: ${item.matchedItemLabel}`
+                                  : "Saved Invoice")}
+                            </div>
+                          </div>
+                          <span className="font-mono text-[10px] text-cyan-300 shrink-0 tabular-nums">
+                            {item.invoiceCount}{" "}
+                            {item.invoiceCount === 1 ? "inv" : "invs"}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              <Filter
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="h-3.5 w-3.5 hidden sm:block shrink-0"
-              />
-              <div className="w-full sm:w-44 [&>div]:w-full [&_select]:w-full [&_select]:h-8 [&_select]:py-0 [&_select]:text-xs">
+              <Calendar className="h-3.5 w-3.5 text-cyan-400 hidden sm:block shrink-0" />
+              <div className="w-36 [&>div]:w-full [&_select]:w-full [&_select]:h-8 [&_select]:py-0 [&_select]:text-xs">
+                <SelectInput
+                  aria-label="Date range filter"
+                  value={dateRangeFilter}
+                  disabled={locked}
+                  onChange={(e) =>
+                    setDateRangeFilter(e.target.value as DateRangeFilter)
+                  }
+                  options={[
+                    { value: "ALL", label: "All Dates" },
+                    { value: "TODAY", label: "Today" },
+                    { value: "LAST_7_DAYS", label: "Last 7 Days" },
+                    { value: "LAST_30_DAYS", label: "Last 30 Days" },
+                  ]}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Filter className="h-3.5 w-3.5 text-cyan-400 hidden sm:block shrink-0" />
+              <div className="w-40 [&>div]:w-full [&_select]:w-full [&_select]:h-8 [&_select]:py-0 [&_select]:text-xs">
                 <SelectInput
                   aria-label="Payment mode filter"
                   value={paymentModeFilter}
@@ -672,11 +878,10 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                   }
                   options={[
                     { value: "ALL", label: "All Payment Modes" },
-                    { value: "cash", label: "Cash" },
-                    { value: "bankTransfer", label: "Bank Transfer" },
-                    { value: "cheque", label: "Cheque" },
-                    { value: "mobileWallet", label: "Mobile Wallet" },
-                    { value: "creditAccount", label: "Credit / Khata" },
+                    ...availablePaymentModes.map((m) => ({
+                      value: m.key,
+                      label: m.label,
+                    })),
                   ]}
                 />
               </div>
@@ -686,194 +891,207 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
               <ActionButton
                 variant="secondary"
                 icon={<RotateCcw className="h-3.5 w-3.5" />}
-                onClick={handleResetFilters}
+                onClick={() => {
+                  handleResetFilters();
+                  searchInputRef.current?.focus();
+                }}
+                className="h-8 px-2.5 text-xs"
               >
-                Reset
+                <span>Reset</span>
               </ActionButton>
             )}
           </div>
-
-          {customerLeaderboard.length > 0 && (
-            <div className="flex items-center gap-1.5 overflow-x-auto max-w-full">
-              {customerLeaderboard.slice(0, 3).map((cust, idx) => {
-                const active = selectedCustomerKey === cust.key;
-                return (
-                  <button
-                    key={cust.key}
-                    type="button"
-                    onClick={() => handleSelectCustomer(cust)}
-                    style={{
-                      ...TAG_STYLE,
-                      borderColor: active
-                        ? "var(--sbt-primary)"
-                        : "var(--sbt-border)",
-                    }}
-                    className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] shrink-0 cursor-pointer hover:opacity-85"
-                  >
-                    <span className="font-bold">#{idx + 1}</span>
-                    <span className="font-medium truncate max-w-[100px]">
-                      {cust.customerName}
-                    </span>
-                    <span
-                      style={{ color: "var(--sbt-primary)" }}
-                      className="font-semibold tabular-nums"
-                    >
-                      {currencySymbol} {cust.totalProfit.toLocaleString()}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
         </div>
       </div>
 
-      {/* Customer All-Time Summary Strip (Shown when Customer is Searched or Selected) */}
-      {activeCustomerStat && (
+      {activeCustomerDetail && (
         <div
-          style={SURFACE_STYLE}
-          className="px-4 py-2 flex flex-wrap items-center justify-between gap-3 shrink-0"
+          style={getPanelStyle()}
+          className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-3 shrink-0 border-cyan-400/35"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <UserCheck
-              style={{ color: "var(--sbt-primary)" }}
-              className="h-4 w-4 shrink-0"
-            />
-            <div className="min-w-0">
-              <span className="text-xs font-bold">
-                {activeCustomerStat.customerName}
+            <UserCheck className="h-4 w-4 text-cyan-400 shrink-0" />
+            <div className="min-w-0 flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-bold text-slate-100">
+                {activeCustomerDetail.customerName}
               </span>
-              {activeCustomerStat.customerPhone && (
-                <span
-                  style={{ color: "var(--sbt-text-muted)" }}
-                  className="ml-2 text-[11px] font-mono"
-                >
-                  {activeCustomerStat.customerPhone}
+              {activeCustomerDetail.customerPhone && (
+                <span className="font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                  {activeCustomerDetail.customerPhone}
                 </span>
               )}
-              <span
-                style={{ color: "var(--sbt-text-muted)" }}
-                className="ml-2 text-[11px]"
-              >
-                · Margin {activeCustomerStat.marginPct}%
+              <span className="rounded bg-cyan-500/15 border border-cyan-400/30 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-300 whitespace-nowrap">
+                Margin {activeCustomerDetail.marginPct}%
               </span>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
-            <div>
-              <span style={{ color: "var(--sbt-text-muted)" }}>
-                All-Time Invoices:{" "}
-              </span>
-              <span className="font-bold">
-                {activeCustomerStat.invoiceCount.toLocaleString()}
+            <div className="whitespace-nowrap">
+              <span className="text-slate-400">Invoices: </span>
+              <span className="font-mono font-bold text-slate-100">
+                {activeCustomerDetail.invoiceCount.toLocaleString()}
               </span>
             </div>
-            <div>
-              <span style={{ color: "var(--sbt-text-muted)" }}>
-                All-Time Total:{" "}
+            <div className="whitespace-nowrap">
+              <span className="text-slate-400">Items: </span>
+              <span className="font-mono font-bold text-cyan-300">
+                {activeCustomerDetail.totalItems.toLocaleString()}
               </span>
-              <span className="font-bold">
+            </div>
+            <div className="whitespace-nowrap">
+              <span className="text-slate-400">Qty: </span>
+              <span className="font-mono font-bold text-slate-200">
+                {activeCustomerDetail.totalQty.toLocaleString()}
+              </span>
+            </div>
+            <div className="whitespace-nowrap">
+              <span className="text-slate-400">Total: </span>
+              <span className="font-mono font-bold text-cyan-300">
                 {currencySymbol}{" "}
-                {activeCustomerStat.totalAmount.toLocaleString()}
+                {activeCustomerDetail.totalAmount.toLocaleString()}
               </span>
             </div>
-            <div>
-              <span style={{ color: "var(--sbt-text-muted)" }}>
-                All-Time Profit:{" "}
-              </span>
-              <span
-                style={{
-                  color:
-                    activeCustomerStat.totalProfit >= 0
-                      ? "var(--sbt-primary)"
-                      : "var(--sbt-danger)",
-                }}
-                className="font-bold"
-              >
+            <div className="whitespace-nowrap">
+              <span className="text-slate-400">Paid: </span>
+              <span className="font-mono font-bold text-slate-200">
                 {currencySymbol}{" "}
-                {activeCustomerStat.totalProfit.toLocaleString()}
+                {activeCustomerDetail.totalPaid.toLocaleString()}
               </span>
             </div>
-            {selectedCustomerKey !== "ALL" && (
-              <button
-                type="button"
-                onClick={() => setSelectedCustomerKey("ALL")}
-                className="text-[11px] underline cursor-pointer"
-              >
-                Show All
-              </button>
+            {activeCustomerDetail.totalDue > 0 && (
+              <div className="whitespace-nowrap">
+                <span className="text-slate-400">Due: </span>
+                <span className="font-mono font-bold text-amber-300">
+                  {currencySymbol}{" "}
+                  {activeCustomerDetail.totalDue.toLocaleString()}
+                </span>
+              </div>
             )}
+            <div className="whitespace-nowrap">
+              <span className="text-slate-400">Profit: </span>
+              <span
+                className={`font-mono font-bold ${
+                  activeCustomerDetail.totalProfit >= 0
+                    ? "text-emerald-300"
+                    : "text-rose-300"
+                }`}
+              >
+                {currencySymbol}{" "}
+                {activeCustomerDetail.totalProfit.toLocaleString()}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleResetFilters}
+              className="text-[11px] font-semibold text-cyan-300 hover:underline cursor-pointer whitespace-nowrap"
+            >
+              Show All
+            </button>
           </div>
         </div>
       )}
 
-      {/* Main Ledger Table */}
       <div
-        style={SURFACE_STYLE}
-        className="flex-1 min-h-0 flex flex-col overflow-hidden"
+        style={getPanelStyle()}
+        className="relative z-10 flex-1 min-h-0 flex flex-col overflow-hidden shadow-lg"
       >
-        <div className="flex-1 min-h-0 overflow-auto">
-          <table className="w-full text-left border-collapse text-xs">
+        <div className="sbt-history-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
+          <table className="w-full table-auto text-left border-collapse text-[10px]">
             <thead
-              style={{
-                backgroundColor: "var(--sbt-subtle-bg)",
-                borderBottom: "1px solid var(--sbt-border)",
-                color: "var(--sbt-text-muted)",
-              }}
-              className="sticky top-0 z-10"
+              style={{ borderBottom: "1px solid rgba(148, 163, 184, 0.16)" }}
+              className="sticky top-0 z-10 bg-slate-950/95 text-slate-400"
             >
               <tr>
-                <th className="py-2.5 px-4 text-[10px] font-semibold uppercase tracking-wider whitespace-nowrap">
-                  Invoice #
+                <th className="py-2 px-1.5 text-[9px] font-bold uppercase tracking-wider whitespace-nowrap">
+                  Inv #
                 </th>
-                <th className="py-2.5 px-4 text-[10px] font-semibold uppercase tracking-wider whitespace-nowrap">
-                  Date
+                <th className="py-2 px-1.5 text-[9px] font-bold uppercase tracking-wider whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSort("DATE")}
+                    className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-slate-200 cursor-pointer"
+                  >
+                    <span>Date</span>
+                    {renderSortIcon("DATE")}
+                  </button>
                 </th>
-                <th className="py-2.5 px-4 text-[10px] font-semibold uppercase tracking-wider">
+                <th className="py-2 px-1.5 text-[9px] font-bold uppercase tracking-wider whitespace-nowrap">
                   Customer
                 </th>
-                <th className="py-2.5 px-4 text-[10px] font-semibold uppercase tracking-wider whitespace-nowrap">
+                <th className="py-2 px-1.5 text-[9px] font-bold uppercase tracking-wider whitespace-nowrap">
                   Warehouse
                 </th>
-                <th className="py-2.5 px-4 text-[10px] font-semibold uppercase tracking-wider whitespace-nowrap">
+                <th className="py-2 px-1.5 text-[9px] font-bold uppercase tracking-wider text-center whitespace-nowrap">
                   Payment
                 </th>
-                <th className="py-2.5 px-4 text-[10px] font-semibold uppercase tracking-wider text-right whitespace-nowrap">
+                <th
+                  title="Billed line items count"
+                  className="py-2 px-1 text-[9px] font-bold uppercase tracking-wider text-center whitespace-nowrap"
+                >
                   Items
                 </th>
-                <th className="py-2.5 px-4 text-[10px] font-semibold uppercase tracking-wider text-right whitespace-nowrap">
-                  Total
+                <th
+                  title="Total quantity across items"
+                  className="py-2 px-1 text-[9px] font-bold uppercase tracking-wider text-center whitespace-nowrap"
+                >
+                  Qty
                 </th>
-                <th className="py-2.5 px-4 text-[10px] font-semibold uppercase tracking-wider text-right whitespace-nowrap">
-                  Profit
+                <th className="py-2 px-1.5 text-[9px] font-bold uppercase tracking-wider text-right whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSort("TOTAL")}
+                    className="inline-flex items-center justify-end gap-1 ml-auto uppercase tracking-wider hover:text-slate-200 cursor-pointer"
+                  >
+                    <span>Total</span>
+                    {renderSortIcon("TOTAL")}
+                  </button>
                 </th>
-                <th className="py-2.5 px-4 text-[10px] font-semibold uppercase tracking-wider text-right whitespace-nowrap">
+                <th className="py-2 px-1.5 text-[9px] font-bold uppercase tracking-wider text-right whitespace-nowrap">
+                  Paid
+                </th>
+                <th className="py-2 px-1.5 text-[9px] font-bold uppercase tracking-wider text-right whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSort("DUE")}
+                    className="inline-flex items-center justify-end gap-1 ml-auto uppercase tracking-wider hover:text-slate-200 cursor-pointer"
+                  >
+                    <span>Due</span>
+                    {renderSortIcon("DUE")}
+                  </button>
+                </th>
+                <th className="py-2 px-1.5 text-[9px] font-bold uppercase tracking-wider text-right whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSort("PROFIT")}
+                    className="inline-flex items-center justify-end gap-1 ml-auto uppercase tracking-wider hover:text-slate-200 cursor-pointer"
+                  >
+                    <span>Profit</span>
+                    {renderSortIcon("PROFIT")}
+                  </button>
+                </th>
+                <th className="py-2 px-1.5 text-[9px] font-bold uppercase tracking-wider text-right whitespace-nowrap w-[1%]">
                   Actions
                 </th>
               </tr>
             </thead>
-            <tbody>
-              {filteredInvoices.length === 0 ? (
+            <tbody className="divide-y divide-slate-800/75">
+              {paginatedInvoices.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="h-64 px-4 py-12 text-center">
+                  <td colSpan={12} className="h-64 px-4 py-12 text-center">
                     <div className="max-w-sm mx-auto flex flex-col items-center justify-center gap-2">
-                      <ReceiptText
-                        style={{ color: "var(--sbt-text-muted)" }}
-                        className="h-6 w-6 opacity-75"
-                      />
-                      <div className="text-xs font-semibold">
+                      <div className="h-9 w-9 rounded-full bg-slate-800/90 border border-slate-700/80 flex items-center justify-center text-cyan-400">
+                        <ReceiptText className="h-4 w-4" />
+                      </div>
+                      <div className="text-xs font-semibold text-slate-200">
                         {hasActiveFilters
                           ? "No matching invoices found"
                           : "No saved invoices found"}
                       </div>
-                      <p
-                        style={{ color: "var(--sbt-text-muted)" }}
-                        className="text-[11px] leading-relaxed"
-                      >
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
                         {hasActiveFilters
-                          ? "Try clearing your search or changing the payment filter."
-                          : "Invoices created in New Invoice will appear here with all-time customer totals and profit."}
+                          ? "Try clearing your search or changing the active filters."
+                          : "Invoices created in New Invoice will appear here with profit and payment details."}
                       </p>
                       {hasActiveFilters && (
                         <div className="pt-1">
@@ -882,7 +1100,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                             icon={<RotateCcw className="h-3.5 w-3.5" />}
                             onClick={handleResetFilters}
                           >
-                            Reset Filters
+                            <span>Reset Filters</span>
                           </ActionButton>
                         </div>
                       )}
@@ -890,136 +1108,144 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredInvoices.map((inv) => {
-                  const isSelected = selectedRowId === inv.id;
-                  const cKey = buildCustomerKey(
-                    inv.customerName,
-                    inv.customerPhone
-                  );
-                  const cStat = customerLeaderboard.find((c) => c.key === cKey);
-                  const rowProfit = estimateInvoiceProfit(inv);
+                paginatedInvoices.map((entry, rowIdx) => {
+                  const inv = entry.record;
+                  const isSelected = selectedRowId === entry.id;
 
                   return (
                     <tr
-                      key={inv.id}
+                      key={entry.id}
+                      ref={(el) => {
+                        rowRefs.current[entry.id] = el;
+                      }}
                       tabIndex={locked ? -1 : 0}
                       onClick={() => {
                         if (locked) return;
-                        setSelectedRowId(inv.id);
+                        setSelectedRowId(entry.id);
+                      }}
+                      onDoubleClick={() => {
+                        if (locked) return;
+                        setSelectedRowId(entry.id);
                         setPreviewInvoice(inv);
                       }}
                       onKeyDown={(e) => {
-                        if (!locked && (e.key === "Enter" || e.key === " ")) {
+                        if (locked) return;
+                        if (e.key === "ArrowDown") {
                           e.preventDefault();
-                          setSelectedRowId(inv.id);
+                          const nextEntry = paginatedInvoices[rowIdx + 1];
+                          if (nextEntry) {
+                            setSelectedRowId(nextEntry.id);
+                            rowRefs.current[nextEntry.id]?.focus();
+                          }
+                        } else if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          const prevEntry = paginatedInvoices[rowIdx - 1];
+                          if (prevEntry) {
+                            setSelectedRowId(prevEntry.id);
+                            rowRefs.current[prevEntry.id]?.focus();
+                          }
+                        } else if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedRowId(entry.id);
                           setPreviewInvoice(inv);
                         }
                       }}
-                      style={{
-                        borderBottom: "1px solid var(--sbt-border)",
-                        backgroundColor: isSelected
-                          ? "var(--sbt-subtle-bg)"
-                          : "transparent",
-                      }}
-                      className="hover:opacity-95 focus:outline-none cursor-pointer"
+                      className={`transition-colors focus:outline-none cursor-pointer ${
+                        isSelected
+                          ? "bg-cyan-500/12 ring-1 ring-inset ring-cyan-400/25"
+                          : "hover:bg-slate-800/55"
+                      }`}
                     >
-                      <td className="py-2.5 px-4 font-mono font-bold whitespace-nowrap">
+                      <td className="py-2 px-1.5 font-mono font-bold text-cyan-300 whitespace-nowrap">
                         #{inv.invoiceNumber}
                       </td>
-                      <td
-                        style={{ color: "var(--sbt-text-muted)" }}
-                        className="py-2.5 px-4 text-[11px] tabular-nums whitespace-nowrap"
-                      >
+                      <td className="py-2 px-1.5 font-mono text-[10px] text-slate-300 tabular-nums whitespace-nowrap">
                         {formatInvoiceDate(inv.dateIso)}
                       </td>
-                      <td className="py-2.5 px-4">
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold">
-                            {inv.customerName || "Walk-in Customer"}
-                          </span>
-                          {cStat && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleSelectCustomer(cStat);
-                              }}
-                              style={TAG_STYLE}
-                              className="px-1.5 py-0.2 text-[10px] font-medium tabular-nums cursor-pointer hover:opacity-85"
-                            >
-                              {cStat.invoiceCount} inv · {currencySymbol}{" "}
-                              {cStat.totalAmount.toLocaleString()}
-                            </button>
-                          )}
+                      <td className="py-2 px-1.5 whitespace-nowrap">
+                        <div className="text-[11px] font-semibold text-slate-100">
+                          {entry.customerName || "Walk-in Customer"}
                         </div>
-                        {inv.customerPhone && (
-                          <div
-                            style={{ color: "var(--sbt-text-muted)" }}
-                            className="text-[11px] tabular-nums"
-                          >
-                            {inv.customerPhone}
+                        {entry.customerPhone && (
+                          <div className="font-mono text-[9px] text-slate-400 tabular-nums">
+                            {entry.customerPhone}
                           </div>
                         )}
                       </td>
-                      <td
-                        style={{ color: "var(--sbt-text-muted)" }}
-                        className="py-2.5 px-4 whitespace-nowrap"
-                      >
-                        {warehouseNameMap[inv.warehouseId] || inv.warehouseId}
+                      <td className="py-2 px-1.5 text-[10px] text-slate-300 whitespace-nowrap">
+                        {warehouseNameMap[entry.warehouseId] ||
+                          entry.warehouseId}
                       </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap">
-                        <span
-                          style={TAG_STYLE}
-                          className="px-2 py-0.5 text-[11px] font-medium"
-                        >
+                      <td className="py-2 px-1.5 text-center whitespace-nowrap">
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700 text-[10px] font-semibold text-slate-200 whitespace-nowrap">
                           {formatPaymentModeLabel(inv.paymentMode)}
                         </span>
                       </td>
-                      <td className="py-2.5 px-4 text-right tabular-nums whitespace-nowrap">
-                        {(inv.items || []).length}
+                      <td className="py-2 px-1 text-center font-mono text-[11px] font-bold text-cyan-300 tabular-nums whitespace-nowrap">
+                        {entry.itemsCount}
                       </td>
-                      <td className="py-2.5 px-4 text-right font-bold tabular-nums whitespace-nowrap">
-                        {currencySymbol}{" "}
-                        {(inv.totals?.grandTotal || 0).toLocaleString()}
+                      <td className="py-2 px-1 text-center font-mono text-[11px] font-bold text-slate-200 tabular-nums whitespace-nowrap">
+                        {entry.qtySold}
                       </td>
-                      <td
-                        style={{
-                          color:
-                            rowProfit >= 0
-                              ? "var(--sbt-primary)"
-                              : "var(--sbt-danger)",
-                        }}
-                        className="py-2.5 px-4 text-right font-semibold tabular-nums whitespace-nowrap"
-                      >
-                        {currencySymbol} {rowProfit.toLocaleString()}
+                      <td className="py-2 px-1.5 text-right font-mono text-[11px] font-bold text-slate-100 tabular-nums whitespace-nowrap">
+                        {currencySymbol} {entry.grandTotal.toLocaleString()}
+                      </td>
+                      <td className="py-2 px-1.5 text-right font-mono text-[10px] text-slate-300 tabular-nums whitespace-nowrap">
+                        {entry.paidAmount > 0 ? (
+                          <span>
+                            {currencySymbol} {entry.paidAmount.toLocaleString()}
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">—</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-1.5 text-right font-mono text-[10px] font-semibold tabular-nums whitespace-nowrap">
+                        {entry.dueAmount > 0 ? (
+                          <span className="text-amber-300">
+                            {currencySymbol} {entry.dueAmount.toLocaleString()}
+                          </span>
+                        ) : (
+                          <span className="rounded bg-emerald-500/10 border border-emerald-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300/90">
+                            Paid
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-1.5 text-right whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums ${
+                            entry.profit >= 0
+                              ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                              : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                          }`}
+                        >
+                          {currencySymbol} {entry.profit.toLocaleString()}
+                        </span>
                       </td>
                       <td
                         onClick={(e) => e.stopPropagation()}
-                        className="py-2.5 px-4 text-right whitespace-nowrap"
+                        className="py-2 px-1.5 text-right whitespace-nowrap w-[1%]"
                       >
-                        <div className="inline-flex items-center justify-end gap-2">
+                        <div className="inline-flex items-center justify-end gap-1 whitespace-nowrap">
                           <button
                             type="button"
                             disabled={locked}
                             onClick={() => {
-                              setSelectedRowId(inv.id);
+                              setSelectedRowId(entry.id);
                               setPreviewInvoice(inv);
                             }}
-                            style={{ color: "var(--sbt-primary)" }}
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-cyan-400/25 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20 text-[10px] font-semibold disabled:opacity-40 cursor-pointer transition-colors"
                           >
-                            <Eye className="h-3.5 w-3.5" />
+                            <Eye className="h-2.5 w-2.5" />
                             <span>View</span>
                           </button>
 
                           <button
                             type="button"
                             disabled={locked}
-                            onClick={() => handlePrintInvoice(inv)}
-                            style={{ color: "var(--sbt-text-main)" }}
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
+                            onClick={() => handlePrintThermalInvoice(inv)}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-slate-600/60 bg-slate-800/80 text-slate-200 hover:bg-slate-700/80 text-[10px] font-semibold disabled:opacity-40 cursor-pointer transition-colors"
                           >
-                            <Printer className="h-3.5 w-3.5" />
+                            <Printer className="h-2.5 w-2.5" />
                             <span>Print</span>
                           </button>
 
@@ -1027,10 +1253,9 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                             type="button"
                             disabled={locked}
                             onClick={() => setPendingDeleteInvoice(inv)}
-                            style={{ color: "var(--sbt-danger)" }}
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold hover:underline disabled:opacity-40 cursor-pointer"
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-rose-400/25 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 text-[10px] font-semibold disabled:opacity-40 cursor-pointer transition-colors"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Trash2 className="h-2.5 w-2.5" />
                             <span>Delete</span>
                           </button>
                         </div>
@@ -1043,68 +1268,123 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
           </table>
         </div>
 
-        {/* Footer */}
         <div
-          style={{
-            borderTop: "1px solid var(--sbt-border)",
-            color: "var(--sbt-text-muted)",
-          }}
-          className="px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0"
+          style={{ borderTop: "1px solid rgba(148, 163, 184, 0.14)" }}
+          className="px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 shrink-0 bg-slate-900/50"
         >
-          <span>Click any row to view invoice items</span>
-          <span className="tabular-nums">
-            / Search · Esc Clear · Ctrl+P Print
+          <div className="flex items-center gap-2 flex-wrap">
+            <span>
+              Showing {rangeStart}–{rangeEnd} of {filteredIndexedInvoices.length}
+            </span>
+            <select
+              aria-label="Rows per page"
+              value={pageSize}
+              onChange={(e) => setPageSize(Number(e.target.value))}
+              className="h-6 px-1.5 rounded bg-slate-900 border border-slate-700 font-mono text-[10px] text-slate-200 outline-none focus:border-cyan-400 cursor-pointer"
+            >
+              <option value={25}>25 / page</option>
+              <option value={50}>50 / page</option>
+              <option value={100}>100 / page</option>
+              <option value={250}>250 / page</option>
+            </select>
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                aria-label="Previous page"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="h-6 px-1.5 rounded border border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700 disabled:opacity-40 cursor-pointer inline-flex items-center"
+              >
+                <ChevronLeft className="h-3 w-3" />
+              </button>
+              <span className="font-mono text-[10px] text-slate-300 px-1 tabular-nums">
+                {safePage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                aria-label="Next page"
+                disabled={safePage >= totalPages}
+                onClick={() =>
+                  setCurrentPage((p) => Math.min(totalPages, p + 1))
+                }
+                className="h-6 px-1.5 rounded border border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700 disabled:opacity-40 cursor-pointer inline-flex items-center"
+              >
+                <ChevronRight className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+
+          <span className="font-mono text-[10px] tabular-nums text-slate-400">
+            / Search · Esc Reset · Ctrl+P Print 80mm
           </span>
         </div>
       </div>
 
-      {/* Delete Confirmation Modal */}
       <ModalDialog
         open={Boolean(pendingDeleteInvoice)}
         onClose={() => setPendingDeleteInvoice(null)}
-        maxWidthClass="max-w-sm"
+        maxWidthClass="max-w-md"
         footer={
-          <div className="flex items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <ActionButton
               variant="secondary"
               onClick={() => setPendingDeleteInvoice(null)}
             >
-              Cancel
+              <span>Cancel</span>
             </ActionButton>
             <ActionButton
               variant="danger"
               disabled={locked}
-              onClick={handleConfirmDelete}
-              style={{
-                backgroundColor: "var(--sbt-danger)",
-                color: "#ffffff",
-              }}
+              onClick={handleConfirmDeleteOnly}
             >
-              Delete
+              <span>Delete Only</span>
+            </ActionButton>
+            <ActionButton
+              variant="primary"
+              disabled={locked}
+              icon={<RotateCcw className="h-3.5 w-3.5" />}
+              onClick={handleConfirmReturnStockAndDelete}
+            >
+              <span>Return Stock & Delete</span>
             </ActionButton>
           </div>
         }
       >
-        {pendingDeleteInvoice && (
-          <div className="space-y-2 text-xs">
-            <div className="text-sm font-bold">
-              Delete Invoice #{pendingDeleteInvoice.invoiceNumber}?
+        {pendingDeleteInvoice && pendingReturnPreview && (
+          <div className="space-y-2.5 text-xs">
+            <div className="text-sm font-bold text-rose-300">
+              Invoice #{pendingDeleteInvoice.invoiceNumber} —{" "}
+              {pendingDeleteInvoice.customerName || "Walk-in Customer"}
             </div>
-            <p style={{ color: "var(--sbt-text-muted)" }}>
-              Remove invoice for{" "}
-              <span
-                style={{ color: "var(--sbt-text-main)" }}
-                className="font-semibold"
-              >
-                {pendingDeleteInvoice.customerName}
+            <p className="text-slate-300 leading-relaxed">
+              Agar order wapis aa gaya hai (payment nahi hui ya masla hai), to{" "}
+              <span className="font-semibold text-cyan-300">
+                Return Stock &amp; Delete
               </span>{" "}
-              from saved invoice history?
+              sirf is invoice ka stock wapis warehouse mein add karega. Aam{" "}
+              <span className="font-semibold text-rose-300">Delete Only</span>{" "}
+              sirf history record hatata hai.
             </p>
+            <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-2 space-y-1">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Items in This Invoice ({pendingReturnPreview.items.length})
+              </div>
+              {pendingReturnPreview.items.map((it, i) => (
+                <div
+                  key={`${it.name}-${i}`}
+                  className="flex items-center justify-between text-[11px] font-mono text-slate-200"
+                >
+                  <span className="truncate">{it.name || "Item"}</span>
+                  <span className="text-emerald-300 shrink-0 ml-2">
+                    +{it.returnUnits} {it.unit || "Pcs"}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </ModalDialog>
 
-      {/* Invoice Detail / Print Modal */}
       <ModalDialog
         open={Boolean(previewInvoice)}
         onClose={() => setPreviewInvoice(null)}
@@ -1116,47 +1396,40 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
               disabled={locked}
               icon={<Printer className="h-3.5 w-3.5" />}
               onClick={() => {
-                if (!locked && typeof window !== "undefined") {
-                  window.print();
+                if (previewInvoice) {
+                  handlePrintThermalInvoice(previewInvoice);
                 }
               }}
             >
-              Print
+              <span>Print 80mm</span>
             </ActionButton>
             <ActionButton
               variant="primary"
               onClick={() => setPreviewInvoice(null)}
             >
-              Close
+              <span>Close</span>
             </ActionButton>
           </div>
         }
       >
         {previewInvoice && (
-          <div className="space-y-3 text-xs">
-            <div
-              style={{ borderColor: "var(--sbt-border)" }}
-              className="flex flex-wrap items-start justify-between gap-2 border-b pb-2"
-            >
+          <div className="space-y-3 text-xs text-slate-100">
+            <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-800 pb-2.5">
               <div>
-                <div className="text-sm font-bold">
+                <div className="text-sm font-bold text-white">
                   {settings.company?.name || "Saifi Butt Traders"}
                 </div>
                 {settings.company?.tagline && (
-                  <div
-                    style={{ color: "var(--sbt-text-muted)" }}
-                    className="text-[11px]"
-                  >
+                  <div className="text-[11px] text-slate-400">
                     {settings.company.tagline}
                   </div>
                 )}
               </div>
               <div className="text-right font-mono">
-                <div className="font-bold">#{previewInvoice.invoiceNumber}</div>
-                <div
-                  style={{ color: "var(--sbt-text-muted)" }}
-                  className="text-[11px]"
-                >
+                <div className="font-bold text-cyan-300">
+                  #{previewInvoice.invoiceNumber}
+                </div>
+                <div className="text-[11px] text-slate-400">
                   {formatInvoiceDate(previewInvoice.dateIso)}
                 </div>
               </div>
@@ -1164,60 +1437,59 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
 
             <div className="flex flex-wrap justify-between gap-2 text-[11px]">
               <div>
-                <span style={{ color: "var(--sbt-text-muted)" }}>
-                  Customer:{" "}
-                </span>
-                <span className="font-semibold">
+                <span className="text-slate-400">Customer: </span>
+                <span className="font-semibold text-white">
                   {previewInvoice.customerName}
                 </span>
                 {previewInvoice.customerPhone
                   ? ` (${previewInvoice.customerPhone})`
                   : ""}
+                {previewInvoice.customerAddress
+                  ? ` · ${previewInvoice.customerAddress}`
+                  : ""}
               </div>
               <div>
-                <span style={{ color: "var(--sbt-text-muted)" }}>
-                  Payment:{" "}
-                </span>
-                <span className="font-semibold">
+                <span className="text-slate-400">Payment: </span>
+                <span className="font-semibold text-cyan-300">
                   {formatPaymentModeLabel(previewInvoice.paymentMode)}
                 </span>
               </div>
             </div>
 
-            <div
-              style={{ borderColor: "var(--sbt-border)" }}
-              className="max-h-52 overflow-auto border rounded"
-            >
+            <div className="max-h-52 overflow-auto border border-slate-800 rounded-lg">
               <table className="w-full text-left border-collapse text-xs">
-                <thead style={{ backgroundColor: "var(--sbt-subtle-bg)" }}>
+                <thead className="bg-slate-900/95 text-slate-400">
                   <tr>
                     <th className="py-1.5 px-2.5">Item</th>
                     <th className="py-1.5 px-2.5 text-center">اردو</th>
+                    <th className="py-1.5 px-2.5 text-center">Pack / Unit</th>
                     <th className="py-1.5 px-2.5 text-right">Qty</th>
                     <th className="py-1.5 px-2.5 text-right">Rate</th>
                     <th className="py-1.5 px-2.5 text-right">Total</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody className="divide-y divide-slate-800/80">
                   {(previewInvoice.items || []).map((line) => (
-                    <tr
-                      key={line.id}
-                      style={{ borderTop: "1px solid var(--sbt-border)" }}
-                    >
-                      <td className="py-1.5 px-2.5">{line.name}</td>
+                    <tr key={line.id}>
+                      <td className="py-1.5 px-2.5 font-medium text-slate-100">
+                        {line.name}
+                      </td>
                       <td
                         dir="rtl"
-                        className="font-urdu py-1.5 px-2.5 text-center text-sm font-bold"
+                        className="font-urdu py-1.5 px-2.5 text-center text-sm font-bold text-slate-200"
                       >
                         {line.urduName || "—"}
                       </td>
-                      <td className="py-1.5 px-2.5 text-right tabular-nums">
+                      <td className="py-1.5 px-2.5 text-center text-[11px] text-slate-300 whitespace-nowrap">
+                        {line.unit || "Pcs"}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono tabular-nums text-cyan-300">
                         {line.qty}
                       </td>
-                      <td className="py-1.5 px-2.5 text-right tabular-nums">
+                      <td className="py-1.5 px-2.5 text-right font-mono tabular-nums text-slate-200">
                         {line.unitPrice.toLocaleString()}
                       </td>
-                      <td className="py-1.5 px-2.5 text-right font-semibold tabular-nums">
+                      <td className="py-1.5 px-2.5 text-right font-mono font-bold tabular-nums text-emerald-300">
                         {line.lineTotal.toLocaleString()}
                       </td>
                     </tr>
@@ -1226,12 +1498,44 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
               </table>
             </div>
 
-            <div className="flex items-center justify-between pt-1 text-xs font-bold">
-              <span>Net Total</span>
-              <span className="tabular-nums">
-                {currencySymbol}{" "}
-                {(previewInvoice.totals?.grandTotal || 0).toLocaleString()}
-              </span>
+            <div className="border-t border-slate-800 pt-2 space-y-1 text-xs">
+              {Number(previewInvoice.previousBalance ?? 0) > 0 && (
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-400">Previous Balance</span>
+                  <span className="font-mono tabular-nums font-semibold text-amber-300">
+                    {currencySymbol}{" "}
+                    {Number(previewInvoice.previousBalance).toLocaleString()}
+                  </span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between font-bold text-sm">
+                <span className="text-slate-100">Net Total</span>
+                <span className="font-mono tabular-nums text-cyan-300">
+                  {currencySymbol}{" "}
+                  {extractGrandTotal(previewInvoice).toLocaleString()}
+                </span>
+              </div>
+
+              {extractPaidAmount(previewInvoice) > 0 && (
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-400">Paid Amount</span>
+                  <span className="font-mono tabular-nums font-semibold text-emerald-300">
+                    {currencySymbol}{" "}
+                    {extractPaidAmount(previewInvoice).toLocaleString()}
+                  </span>
+                </div>
+              )}
+
+              {extractDueAmount(previewInvoice) > 0 && (
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-rose-300">Balance Due</span>
+                  <span className="font-mono tabular-nums font-bold text-rose-300">
+                    {currencySymbol}{" "}
+                    {extractDueAmount(previewInvoice).toLocaleString()}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         )}

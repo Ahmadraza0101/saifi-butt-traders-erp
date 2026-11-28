@@ -1,4 +1,4 @@
-import type React from "react";
+﻿import type React from "react";
 import type { SelectOptionItem } from "@/components/ui";
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
 import { ErpSettingsState } from "@/types/erp.types";
@@ -123,6 +123,22 @@ export interface WarehouseTransferPayload {
   subUnitQty?: number;
   loosePcsQty?: number;
   reason?: string;
+}
+
+export interface ReturnedOrderLineInput {
+  itemId?: string;
+  productId?: string;
+  name?: string;
+  unit?: string;
+  qty?: number;
+  packMultiplier?: number;
+  returnUnits?: number;
+}
+
+export interface ReturnInvoiceStockInput {
+  invoiceNumber?: string;
+  warehouseId?: string;
+  items: ReturnedOrderLineInput[];
 }
 
 export interface UpsertInventoryItemInput {
@@ -1539,6 +1555,117 @@ export function adjustItemStockWithUnits(
           ? "Manual Stock Deduction"
           : "Stock Purchase / Receipt"),
   });
+}
+
+export function returnOrderStockFromInvoice(
+  settings: ErpSettingsState,
+  items: InventoryItemRecord[],
+  payload: ReturnInvoiceStockInput,
+  fallbackWarehouseId?: string
+): InventoryActionResult {
+  if (isPaidServiceLocked(settings)) {
+    return {
+      ok: false,
+      error:
+        settings.paidService?.expiredBlockMessage ||
+        "Inventory modifications are locked until paid service is active.",
+    };
+  }
+
+  const list = Array.isArray(items) ? items : [];
+  const lines = Array.isArray(payload?.items) ? payload.items : [];
+  if (lines.length === 0) {
+    return {
+      ok: false,
+      error: "No items found in returned invoice to restore stock.",
+    };
+  }
+
+  const targetWhId =
+    String(payload?.warehouseId ?? "").trim() ||
+    String(fallbackWarehouseId ?? "").trim() ||
+    (settings.warehouses ?? []).find((w) => w && w.isActive !== false)?.id ||
+    "wh-main";
+
+  const whLabel = resolveWarehouseLabel(settings, targetWhId);
+  const nowIso = new Date().toISOString();
+  const nextItems = [...list];
+  const auditEntries: InventoryAuditEntry[] = [];
+  let totalRestoredPcs = 0;
+
+  for (const line of lines) {
+    const lineId = String(line.itemId ?? line.productId ?? "").trim();
+    const lineName = String(line.name ?? "").trim().toLowerCase();
+
+    const idx = nextItems.findIndex((invItem) => {
+      if (!invItem || invItem.isActive === false) return false;
+      if (lineId && invItem.id === lineId) return true;
+      if (lineName && invItem.name.trim().toLowerCase() === lineName) return true;
+      return false;
+    });
+
+    if (idx === -1) continue;
+
+    const invItem = nextItems[idx];
+    const directReturnUnits = toSafeFiniteNumber(line.returnUnits, NaN);
+    const qty = Math.max(0, toSafeFiniteNumber(line.qty, 0));
+    const multiplier = Math.max(1, toSafeFiniteNumber(line.packMultiplier, 1));
+    const restoreDelta = roundQuantity(
+      Number.isFinite(directReturnUnits) && directReturnUnits > 0
+        ? directReturnUnits
+        : qty * multiplier
+    );
+
+    if (restoreDelta <= 0) continue;
+
+    const currentWhQty = toSafeFiniteNumber(
+      invItem.warehouseStock?.[targetWhId],
+      0
+    );
+    const nextWhQty = roundQuantity(currentWhQty + restoreDelta);
+
+    const updatedItem: InventoryItemRecord = {
+      ...invItem,
+      updatedAt: nowIso,
+      warehouseStock: {
+        ...(invItem.warehouseStock ?? {}),
+        [targetWhId]: nextWhQty,
+      },
+    };
+
+    nextItems[idx] = updatedItem;
+    totalRestoredPcs = roundQuantity(totalRestoredPcs + restoreDelta);
+
+    auditEntries.push({
+      id: buildAuditId(),
+      timestamp: nowIso,
+      itemId: invItem.id,
+      sku: invItem.sku,
+      itemName: invItem.name,
+      warehouseId: targetWhId,
+      warehouseName: whLabel,
+      type: "STOCK_IN",
+      deltaPcs: restoreDelta,
+      balanceAfterPcs: nextWhQty,
+      reason: payload.invoiceNumber
+        ? `Returned Order - Invoice #${payload.invoiceNumber}`
+        : "Returned Order Stock Restore",
+    });
+  }
+
+  if (totalRestoredPcs <= 0) {
+    return {
+      ok: false,
+      error: "Matching inventory items or positive return quantities not found.",
+    };
+  }
+
+  return {
+    ok: true,
+    nextItems,
+    addedPieces: totalRestoredPcs,
+    auditEntries,
+  };
 }
 
 export function transferItemStockBetweenWarehouses(
