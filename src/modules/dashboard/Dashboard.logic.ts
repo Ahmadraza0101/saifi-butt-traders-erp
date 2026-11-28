@@ -14,6 +14,9 @@ import {
   SupplierLedgerAccount,
 } from "@/modules/supplier-ledger/SupplierLedger.logic";
 
+export type DashboardPeriodFilter = "all" | "today" | "7d" | "30d";
+export type DashboardStockFilterMode = "all" | "low" | "out";
+
 export interface DashboardMetrics {
   totalSales: number;
   totalInvoicesCount: number;
@@ -33,6 +36,174 @@ export interface LowStockAlertItem {
   qty: number;
   reorderLevel: number;
   unit: string;
+}
+
+export interface EnrichedStockAlertItem extends LowStockAlertItem {
+  minStock: number;
+  isOut: boolean;
+}
+
+export interface TopSellingItemRow {
+  id: string;
+  name: string;
+  urduName?: string;
+  revenue: number;
+  qty: number;
+}
+
+export interface TopReceivableRow {
+  id: string;
+  name: string;
+  due: number;
+}
+
+export interface PaymentBreakdownRow {
+  mode: string;
+  label: string;
+  amount: number;
+  percent: number;
+}
+
+export interface SevenDayTrendPoint {
+  key: string;
+  label: string;
+  sales: number;
+  expense: number;
+}
+
+export interface DashboardAnalytics {
+  avgOrderValue: number;
+  stockValue: number;
+  stockCostValue: number;
+  totalAlertCount: number;
+  lowStockCount: number;
+  outOfStockCount: number;
+  healthySkuCount: number;
+  stockHealthPercent: number;
+  immediateCollection: number;
+  creditSalesTotal: number;
+  cashSharePercent: number;
+  paymentBreakdown: PaymentBreakdownRow[];
+  topSellingItems: TopSellingItemRow[];
+  expenseRatio: number;
+  netLedgerPosition: number;
+  topReceivables: TopReceivableRow[];
+  daysSeries: SevenDayTrendPoint[];
+  maxSeriesValue: number;
+  sevenDaySalesTotal: number;
+  sevenDayExpenseTotal: number;
+  enrichedStockAlerts: EnrichedStockAlertItem[];
+  filteredStockAlerts: EnrichedStockAlertItem[];
+}
+
+const PAYMENT_MODE_LABELS: Record<string, string> = {
+  cash: "Cash",
+  bankTransfer: "Bank",
+  cheque: "Cheque",
+  mobileWallet: "Wallet",
+  creditAccount: "Credit",
+};
+
+export function getPaymentModeLabel(mode?: string): string {
+  if (!mode) return "Cash";
+  return PAYMENT_MODE_LABELS[mode] || mode;
+}
+
+export function getItemPricing(item: InventoryItemRecord): {
+  salePrice: number;
+  purchasePrice: number;
+} {
+  const raw = item as unknown as {
+    salePrice?: number;
+    retailPrice?: number;
+    rate?: number;
+    purchasePrice?: number;
+    costPrice?: number;
+    unitCost?: number;
+  };
+  const purchase = Number(
+    raw.purchasePrice ?? raw.costPrice ?? raw.unitCost ?? 0
+  );
+  const sale = Number(
+    raw.salePrice ?? raw.retailPrice ?? raw.rate ?? purchase ?? 0
+  );
+  return {
+    salePrice: Number.isFinite(sale) ? sale : 0,
+    purchasePrice: Number.isFinite(purchase) ? purchase : 0,
+  };
+}
+
+export function getItemMinStock(item: InventoryItemRecord): number {
+  const raw = item as unknown as {
+    minStock?: number;
+    minStockLevel?: number;
+    reorderLevel?: number;
+    lowStockThreshold?: number;
+  };
+  const val = Number(
+    raw.minStock ??
+      raw.minStockLevel ??
+      raw.reorderLevel ??
+      raw.lowStockThreshold ??
+      0
+  );
+  return Number.isFinite(val) && val > 0 ? val : 0;
+}
+
+export function parseValidDate(dateInput?: string): Date | null {
+  if (!dateInput) return null;
+  const d = new Date(dateInput);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+export function formatCompactDate(dateInput?: string): string {
+  const dt = parseValidDate(dateInput);
+  if (!dt) return "—";
+  return dt.toLocaleDateString("en-PK", {
+    day: "2-digit",
+    month: "short",
+  });
+}
+
+export function isWithinPeriod(
+  dateInput: string | undefined,
+  period: DashboardPeriodFilter
+): boolean {
+  if (period === "all") return true;
+  const dt = parseValidDate(dateInput);
+  if (!dt) return true;
+
+  const now = new Date();
+  if (period === "today") {
+    return (
+      dt.getFullYear() === now.getFullYear() &&
+      dt.getMonth() === now.getMonth() &&
+      dt.getDate() === now.getDate()
+    );
+  }
+
+  const days = period === "7d" ? 7 : 30;
+  const cutoff = new Date();
+  cutoff.setHours(0, 0, 0, 0);
+  cutoff.setDate(cutoff.getDate() - (days - 1));
+  return dt.getTime() >= cutoff.getTime();
+}
+
+export function toDayKey(dateInput?: string): string {
+  const parsed = parseValidDate(dateInput) ?? new Date();
+  const year = parsed.getFullYear();
+  const month = String(parsed.getMonth() + 1).padStart(2, "0");
+  const day = String(parsed.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function formatShortDay(date: Date): string {
+  return date.toLocaleDateString("en-US", { weekday: "short" });
+}
+
+export function formatSignedAmount(symbol: string, value: number): string {
+  const prefix = value > 0 ? "+" : value < 0 ? "-" : "";
+  return `${prefix}${symbol} ${Math.abs(value).toLocaleString()}`;
 }
 
 export function calculateDashboardMetrics(params: {
@@ -133,4 +304,292 @@ export function getLowStockAlertItems(
     })
     .filter((row) => row.qty <= row.reorderLevel)
     .slice(0, limit);
+}
+
+export function buildDashboardAnalytics(params: {
+  allInvoices: SavedInvoiceRecord[];
+  allExpenses: ExpenseRecord[];
+  periodInvoices: SavedInvoiceRecord[];
+  customerAccounts: CustomerLedgerAccount[];
+  inventoryItems: InventoryItemRecord[];
+  selectedWarehouseId?: string;
+  stockFilter?: DashboardStockFilterMode;
+  metrics: DashboardMetrics;
+}): DashboardAnalytics {
+  const whId = params.selectedWarehouseId || "ALL";
+  const stockFilter = params.stockFilter || "all";
+  const { metrics } = params;
+
+  const scopedInvoices =
+    whId !== "ALL"
+      ? (params.periodInvoices || []).filter((inv) => inv.warehouseId === whId)
+      : params.periodInvoices || [];
+
+  const allScopedInvoices =
+    whId !== "ALL"
+      ? (params.allInvoices || []).filter((inv) => inv.warehouseId === whId)
+      : params.allInvoices || [];
+
+  const allScopedExpenses =
+    whId !== "ALL"
+      ? (params.allExpenses || []).filter(
+          (exp) => !exp.warehouseId || exp.warehouseId === whId
+        )
+      : params.allExpenses || [];
+
+  const baseStockAlerts = getLowStockAlertItems(
+    params.inventoryItems || [],
+    whId,
+    20
+  );
+
+  const itemById = new Map<string, InventoryItemRecord>();
+  for (const invItem of params.inventoryItems || []) {
+    itemById.set(invItem.id, invItem);
+  }
+
+  const enrichedStockAlerts: EnrichedStockAlertItem[] = baseStockAlerts.map(
+    (alert) => {
+      const matched = itemById.get(alert.id);
+      const minStock = matched ? getItemMinStock(matched) : 0;
+      return {
+        ...alert,
+        minStock,
+        isOut: alert.qty <= 0,
+      };
+    }
+  );
+
+  const knownIds = new Set(enrichedStockAlerts.map((a) => a.id));
+  for (const invItem of params.inventoryItems || []) {
+    if (knownIds.has(invItem.id)) continue;
+    const qty = getItemTotalStock(invItem, whId);
+    const minStock = getItemMinStock(invItem);
+    if (qty > 0 && minStock > 0 && qty <= minStock) {
+      const raw = invItem as unknown as {
+        sku?: string;
+        name?: string;
+        urduName?: string;
+        unit?: string;
+      };
+      enrichedStockAlerts.push({
+        id: invItem.id,
+        sku: raw.sku || invItem.id,
+        name: raw.name || "Item",
+        urduName: raw.urduName,
+        qty,
+        reorderLevel: minStock,
+        unit: raw.unit || "pcs",
+        minStock,
+        isOut: false,
+      });
+    }
+  }
+
+  const lowStockCount = enrichedStockAlerts.filter((i) => !i.isOut).length;
+  const outOfStockCount = enrichedStockAlerts.filter((i) => i.isOut).length;
+
+  let filteredStockAlerts: EnrichedStockAlertItem[];
+  if (stockFilter === "low") {
+    filteredStockAlerts = enrichedStockAlerts.filter((i) => !i.isOut).slice(0, 6);
+  } else if (stockFilter === "out") {
+    filteredStockAlerts = enrichedStockAlerts.filter((i) => i.isOut).slice(0, 6);
+  } else {
+    const lowItems = enrichedStockAlerts.filter((i) => !i.isOut);
+    const outItems = enrichedStockAlerts.filter((i) => i.isOut);
+    const combined: EnrichedStockAlertItem[] = [];
+    const maxLen = Math.max(lowItems.length, outItems.length);
+    for (let i = 0; i < maxLen && combined.length < 6; i++) {
+      if (i < lowItems.length && combined.length < 6) {
+        combined.push(lowItems[i]);
+      }
+      if (i < outItems.length && combined.length < 6) {
+        combined.push(outItems[i]);
+      }
+    }
+    filteredStockAlerts = combined;
+  }
+
+  const avgOrderValue =
+    scopedInvoices.length > 0
+      ? Math.round(metrics.totalSales / scopedInvoices.length)
+      : 0;
+
+  let stockValue = 0;
+  let stockCostValue = 0;
+  for (const item of params.inventoryItems || []) {
+    const qty = Math.max(0, getItemTotalStock(item, whId));
+    const { salePrice, purchasePrice } = getItemPricing(item);
+    stockValue += qty * Math.max(0, salePrice);
+    stockCostValue += qty * Math.max(0, purchasePrice);
+  }
+
+  const totalAlertCount = Math.max(
+    metrics.lowOrOutStockCount,
+    enrichedStockAlerts.length
+  );
+  const healthySkuCount = Math.max(0, metrics.activeSkus - totalAlertCount);
+  const stockHealthPercent =
+    metrics.activeSkus > 0
+      ? Math.round((healthySkuCount / metrics.activeSkus) * 100)
+      : 100;
+
+  let immediateCollection = 0;
+  let creditSalesTotal = 0;
+  const modeTotals = new Map<string, number>();
+  const itemSalesMap = new Map<string, TopSellingItemRow>();
+
+  for (const inv of scopedInvoices) {
+    const mode = inv.paymentMode || "cash";
+    const amt = Number(inv.totals?.grandTotal ?? 0);
+    modeTotals.set(mode, (modeTotals.get(mode) ?? 0) + amt);
+
+    if (mode === "creditAccount") {
+      creditSalesTotal += amt;
+    } else {
+      immediateCollection += amt;
+    }
+
+    const lineItems = Array.isArray(inv.items) ? inv.items : [];
+    for (const line of lineItems) {
+      const key = line.itemId || line.sku || line.name;
+      const prev = itemSalesMap.get(key) ?? {
+        id: key,
+        name: line.name || line.sku || "Item",
+        urduName: line.urduName,
+        revenue: 0,
+        qty: 0,
+      };
+      prev.revenue += Number(
+        line.lineTotal ?? Number(line.qty || 0) * Number(line.unitPrice || 0)
+      );
+      prev.qty += Number(line.qty ?? 0);
+      if (!prev.urduName && line.urduName) {
+        prev.urduName = line.urduName;
+      }
+      itemSalesMap.set(key, prev);
+    }
+  }
+
+  const cashSharePercent =
+    metrics.totalSales > 0
+      ? Math.min(
+          100,
+          Math.max(0, Math.round((immediateCollection / metrics.totalSales) * 100))
+        )
+      : 0;
+
+  const topSellingItems = Array.from(itemSalesMap.values())
+    .sort((a, b) => b.revenue - a.revenue)
+    .slice(0, 3);
+
+  const paymentBreakdown: PaymentBreakdownRow[] = Array.from(modeTotals.entries())
+    .map(([mode, amount]) => ({
+      mode,
+      label: getPaymentModeLabel(mode),
+      amount,
+      percent:
+        metrics.totalSales > 0
+          ? Math.min(100, Math.round((amount / metrics.totalSales) * 100))
+          : 0,
+    }))
+    .sort((a, b) => b.amount - a.amount);
+
+  const expenseRatio =
+    metrics.totalSales > 0
+      ? Math.min(
+          100,
+          Math.round((metrics.totalExpenses / metrics.totalSales) * 100)
+        )
+      : metrics.totalExpenses > 0
+        ? 100
+        : 0;
+
+  const netLedgerPosition =
+    metrics.customerReceivable - metrics.supplierPayable;
+
+  const topReceivables: TopReceivableRow[] = [...(params.customerAccounts || [])]
+    .map((acc) => {
+      const raw = acc as unknown as {
+        balance?: number;
+        receivable?: number;
+        name?: string;
+        customerName?: string;
+      };
+      const due =
+        typeof raw.receivable === "number"
+          ? raw.receivable
+          : Number(raw.balance ?? 0);
+      return {
+        id: acc.id,
+        name: raw.name || raw.customerName || "Customer",
+        due,
+      };
+    })
+    .filter((c) => c.due > 0)
+    .sort((a, b) => b.due - a.due)
+    .slice(0, 3);
+
+  const salesByDay = new Map<string, number>();
+  const expByDay = new Map<string, number>();
+
+  for (const inv of allScopedInvoices) {
+    const key = toDayKey(inv.dateIso);
+    salesByDay.set(
+      key,
+      (salesByDay.get(key) ?? 0) + Number(inv.totals?.grandTotal ?? 0)
+    );
+  }
+
+  for (const exp of allScopedExpenses) {
+    const key = toDayKey(exp.dateIso);
+    expByDay.set(key, (expByDay.get(key) ?? 0) + Number(exp.amount ?? 0));
+  }
+
+  const daysSeries: SevenDayTrendPoint[] = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() - i);
+    const key = toDayKey(d.toISOString());
+    daysSeries.push({
+      key,
+      label: formatShortDay(d),
+      sales: salesByDay.get(key) ?? 0,
+      expense: expByDay.get(key) ?? 0,
+    });
+  }
+
+  const maxSeriesValue = Math.max(
+    1,
+    ...daysSeries.flatMap((d) => [d.sales, d.expense])
+  );
+
+  const sevenDaySalesTotal = daysSeries.reduce((sum, d) => sum + d.sales, 0);
+  const sevenDayExpenseTotal = daysSeries.reduce((sum, d) => sum + d.expense, 0);
+
+  return {
+    avgOrderValue,
+    stockValue,
+    stockCostValue,
+    totalAlertCount,
+    lowStockCount,
+    outOfStockCount,
+    healthySkuCount,
+    stockHealthPercent,
+    immediateCollection,
+    creditSalesTotal,
+    cashSharePercent,
+    paymentBreakdown,
+    topSellingItems,
+    expenseRatio,
+    netLedgerPosition,
+    topReceivables,
+    daysSeries,
+    maxSeriesValue,
+    sevenDaySalesTotal,
+    sevenDayExpenseTotal,
+    enrichedStockAlerts,
+    filteredStockAlerts,
+  };
 }
