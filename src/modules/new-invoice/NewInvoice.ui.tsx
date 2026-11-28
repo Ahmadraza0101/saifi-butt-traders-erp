@@ -1435,7 +1435,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
         ).trim()
       ) ||
       itemPackProfile.subPcs > 1 ||
-      selectedItemStockSnapshot.wholeSubQty > 0;
+      selectedItemStockSnapshot.subQty > 0;
 
     const parts: string[] = [];
 
@@ -1447,7 +1447,7 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
 
     if (hasSub && subLabel) {
       parts.push(
-        `${subLabel} (${formatCleanNumber(selectedItemStockSnapshot.wholeSubQty)})`
+        `${subLabel} (${formatCleanNumber(selectedItemStockSnapshot.subQty)})`
       );
     }
 

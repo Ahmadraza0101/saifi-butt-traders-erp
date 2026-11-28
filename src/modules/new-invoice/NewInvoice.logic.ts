@@ -349,6 +349,121 @@ function roundQty(value: number): number {
   return Math.round(value * 10000) / 10000;
 }
 
+function extractPackMetricsFromItem(
+  item: InventoryItemRecord,
+  breakdown?: InventoryUnitBreakdown | null
+): {
+  masterLabel: string;
+  masterPcs: number;
+  subLabel: string;
+  subPcs: number;
+} {
+  const raw = item as InventoryItemRecord & Record<string, unknown>;
+  const bd = breakdown as (InventoryUnitBreakdown & Record<string, unknown>) | null | undefined;
+
+  const masterLabel =
+    String(
+      raw.masterUnit ??
+        raw.masterUnitName ??
+        raw.cartonLabel ??
+        raw.cartonName ??
+        bd?.masterUnitLabel ??
+        ""
+    ).trim() || "Carton";
+
+  const subLabel =
+    String(
+      raw.subUnit ??
+        raw.subUnitName ??
+        raw.boxLabel ??
+        raw.boxName ??
+        bd?.subUnitLabel ??
+        ""
+    ).trim() || "Box";
+
+  const masterCandidates: unknown[] = [
+    bd?.totalPcsPerMaster,
+    raw.totalPcsPerMaster,
+    raw.pcsPerMaster,
+    raw.masterPcs,
+    raw.cartonPcs,
+    raw.pcsPerCarton,
+    raw.piecesPerCarton,
+  ];
+
+  const subCandidates: unknown[] = [
+    raw.pcsPerSubUnit,
+    raw.innerPcs,
+    raw.boxPcs,
+    raw.pcsPerBox,
+    raw.piecesPerBox,
+    raw.subUnitPcs,
+    bd?.innerPcsPerSubUnit,
+  ];
+
+  const nestedArrays = [raw.packUnits, raw.units, raw.packSizes, raw.conversions];
+  for (const arr of nestedArrays) {
+    if (!Array.isArray(arr)) continue;
+    for (const entry of arr) {
+      if (!entry || typeof entry !== "object") continue;
+      const e = entry as Record<string, unknown>;
+      const lbl = String(e.label ?? e.name ?? e.unit ?? "").toLowerCase();
+      const mult = Number(
+        e.multiplier ?? e.pcs ?? e.pieces ?? e.qty ?? e.conversion ?? 0
+      );
+      if (!Number.isFinite(mult) || mult <= 1) continue;
+      if (lbl.includes("carton") || lbl.includes("master") || lbl.includes("ctn")) {
+        masterCandidates.push(mult);
+      } else if (
+        lbl.includes("box") ||
+        lbl.includes("sub") ||
+        lbl.includes("jar") ||
+        lbl.includes("dozen")
+      ) {
+        subCandidates.push(mult);
+      }
+    }
+  }
+
+  const pickPositiveGtOne = (vals: unknown[]): number => {
+    for (const v of vals) {
+      const n = Number(v ?? 0);
+      if (Number.isFinite(n) && n > 1) return n;
+    }
+    return 0;
+  };
+
+  let masterPcs = pickPositiveGtOne(masterCandidates);
+  let subPcs = pickPositiveGtOne(subCandidates);
+
+  const boxesPerCarton = Number(
+    raw.boxesPerCarton ?? raw.subUnitsPerMaster ?? bd?.subUnitsPerMaster ?? 0
+  );
+  if (
+    subPcs <= 1 &&
+    masterPcs > 1 &&
+    Number.isFinite(boxesPerCarton) &&
+    boxesPerCarton > 1
+  ) {
+    subPcs = masterPcs / boxesPerCarton;
+  }
+  if (
+    masterPcs <= 1 &&
+    subPcs > 1 &&
+    Number.isFinite(boxesPerCarton) &&
+    boxesPerCarton > 1
+  ) {
+    masterPcs = subPcs * boxesPerCarton;
+  }
+
+  return {
+    masterLabel,
+    masterPcs: masterPcs > 1 ? masterPcs : 0,
+    subLabel,
+    subPcs: subPcs > 1 ? subPcs : 0,
+  };
+}
+
 function normalizeAsciiDigits(rawValue: unknown): string {
   return String(rawValue ?? "")
     .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
@@ -385,10 +500,6 @@ function extractCustomerAddressFromInvoice(inv: SavedInvoiceRecord): string {
   return "";
 }
 
-/**
- * Extracts only the NEW receivable portion created by `inv` (excluding any prior `previousBalance`
- * that was rolled into `grandTotal`), so ledger/directory merging never double-counts prior balances.
- */
 function extractInvoiceNewReceivableAmount(inv: SavedInvoiceRecord): number {
   const rawInv = inv as SavedInvoiceRecord & Record<string, unknown>;
   const prevBal = roundMoney(
@@ -1359,49 +1470,14 @@ export function buildItemInventoryPackProfile(
 
   const rawItem = item as InventoryItemRecord & Record<string, unknown>;
   const breakdown: InventoryUnitBreakdown = getItemUnitBreakdown(item, 0);
+  const metrics = extractPackMetricsFromItem(item, breakdown);
 
-  const masterLabel = String(
-    rawItem.masterUnit ??
-      rawItem.masterUnitName ??
-      rawItem.cartonLabel ??
-      rawItem.cartonName ??
-      breakdown.masterUnitLabel ??
-      ""
-  ).trim();
-  const subLabel = String(
-    rawItem.subUnit ??
-      rawItem.subUnitName ??
-      rawItem.boxLabel ??
-      rawItem.boxName ??
-      breakdown.subUnitLabel ??
-      ""
-  ).trim();
+  const masterLabel = metrics.masterLabel;
+  const subLabel = metrics.subLabel;
   const baseUnitLabel = String(rawItem.unit || "Pcs").trim();
 
-  const rawMasterPcs =
-    Number(breakdown.totalPcsPerMaster ?? 0) > 0
-      ? Number(breakdown.totalPcsPerMaster)
-      : Number(
-          rawItem.pcsPerMaster ??
-            rawItem.masterPcs ??
-            rawItem.cartonPcs ??
-            rawItem.pcsPerCarton ??
-            0
-        );
-  const rawSubPcs =
-    Number(breakdown.innerPcsPerSubUnit ?? 0) > 0
-      ? Number(breakdown.innerPcsPerSubUnit)
-      : Number(
-          rawItem.pcsPerSubUnit ??
-            rawItem.innerPcs ??
-            rawItem.boxPcs ??
-            rawItem.pcsPerBox ??
-            0
-        );
-
-  const masterPcs =
-    Number.isFinite(rawMasterPcs) && rawMasterPcs > 1 ? rawMasterPcs : 0;
-  const subPcs = Number.isFinite(rawSubPcs) && rawSubPcs > 1 ? rawSubPcs : 0;
+  const masterPcs = metrics.masterPcs;
+  const subPcs = metrics.subPcs;
 
   const modeMultipliers = new Map<SellingUnitMode, SellingModeOption>();
   modeMultipliers.set("pcs", {
@@ -1501,10 +1577,6 @@ export function getDefaultSellingMode(
   return "pcs";
 }
 
-/**
- * Resolves exact per-piece cost first (treating costPrice as sub-unit cost when innerQty/subPcs > 1),
- * then scales to any sellingMode (carton / box / jar / sack / pcs) using that mode's exact pack multiplier.
- */
 export function resolveItemUnitCostForMode(
   item: InventoryItemRecord | null,
   sellingMode: SellingUnitMode
@@ -1724,58 +1796,15 @@ export function buildStockBreakdownSnapshot(params: {
   const safeRequired = roundQty(Math.max(0, Number(requiredPcs || 0)));
   const shortagePcs = roundQty(Math.max(0, safeRequired - totalPcs));
 
-  const rawItem = item as InventoryItemRecord & Record<string, unknown>;
+  const metrics = extractPackMetricsFromItem(item, breakdown);
 
-  const rawMasterLabel = String(
-    rawItem.masterUnit ??
-      rawItem.masterUnitName ??
-      rawItem.cartonLabel ??
-      rawItem.cartonName ??
-      breakdown.masterUnitLabel ??
-      ""
-  ).trim();
-
-  const rawSubLabel = String(
-    rawItem.subUnit ??
-      rawItem.subUnitName ??
-      rawItem.boxLabel ??
-      rawItem.boxName ??
-      breakdown.subUnitLabel ??
-      ""
-  ).trim();
-
-  const fallbackMasterPcs = Number(
-    rawItem.pcsPerMaster ??
-      rawItem.masterPcs ??
-      rawItem.cartonPcs ??
-      rawItem.pcsPerCarton ??
-      breakdown.totalPcsPerMaster ??
-      0
-  );
   const effectiveMasterPcs =
-    profile.masterPcs > 1
-      ? profile.masterPcs
-      : Number.isFinite(fallbackMasterPcs) && fallbackMasterPcs > 1
-        ? fallbackMasterPcs
-        : 0;
-
-  const fallbackSubPcs = Number(
-    rawItem.pcsPerSubUnit ??
-      rawItem.innerPcs ??
-      rawItem.boxPcs ??
-      rawItem.pcsPerBox ??
-      breakdown.innerPcsPerSubUnit ??
-      0
-  );
+    profile.masterPcs > 1 ? profile.masterPcs : metrics.masterPcs;
   const effectiveSubPcs =
-    profile.subPcs > 1
-      ? profile.subPcs
-      : Number.isFinite(fallbackSubPcs) && fallbackSubPcs > 1
-        ? fallbackSubPcs
-        : 0;
+    profile.subPcs > 1 ? profile.subPcs : metrics.subPcs;
 
-  const masterLabel = rawMasterLabel || profile.masterLabel || "Carton";
-  const subLabel = rawSubLabel || profile.subLabel || "Box";
+  const masterLabel = metrics.masterLabel || profile.masterLabel || "Carton";
+  const subLabel = metrics.subLabel || profile.subLabel || "Box";
 
   const masterQty =
     effectiveMasterPcs > 0
@@ -1886,10 +1915,6 @@ export function validateLinesStockForWarehouse(params: {
   return null;
 }
 
-/**
- * Generates sequential invoice numbers without resetting valid 1000+ starting sequences,
- * and advances past any already-used invoice numbers.
- */
 export function formatInvoiceNumber(
   settings: ErpSettingsState,
   _warehouseId?: string,
@@ -3602,10 +3627,6 @@ export function build80mmReceiptHtml(
 const HOST_PRINT_STAGE_ID = "sbt-ctrlp-receipt-stage";
 const HOST_PRINT_STYLE_ID = "sbt-ctrlp-receipt-style";
 
-/**
- * Ensures `Ctrl + P` on the main page prints ONLY the active 80mm receipt instead of a blank page
- * or the full ERP dashboard.
- */
 export function syncHostPrintReceiptStage(
   receipt: ThermalReceiptData | null
 ): void {
