@@ -10,9 +10,14 @@ import {
 } from "@/modules/inventory/Inventory.logic";
 import { SavedInvoiceRecord } from "@/modules/new-invoice/NewInvoice.logic";
 import {
+  ExtendedSettingsState,
+  getEffectiveLowStockThreshold,
+} from "@/modules/settings/Settings.logic";
+import {
   getSupplierBalance,
   SupplierLedgerAccount,
 } from "@/modules/supplier-ledger/SupplierLedger.logic";
+import { ErpSettingsState } from "@/types/erp.types";
 
 export type DashboardPeriodFilter = "all" | "today" | "7d" | "30d";
 export type DashboardStockFilterMode = "all" | "low" | "out";
@@ -104,6 +109,15 @@ const PAYMENT_MODE_LABELS: Record<string, string> = {
   creditAccount: "Credit",
 };
 
+function safeNum(value: unknown, fallback = 0): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function roundMoney(value: number): number {
+  return Math.round(safeNum(value, 0) * 100) / 100;
+}
+
 export function getPaymentModeLabel(mode?: string): string {
   if (!mode) return "Cash";
   return PAYMENT_MODE_LABELS[mode] || mode;
@@ -121,33 +135,41 @@ export function getItemPricing(item: InventoryItemRecord): {
     costPrice?: number;
     unitCost?: number;
   };
-  const purchase = Number(
-    raw.purchasePrice ?? raw.costPrice ?? raw.unitCost ?? 0
+  const purchase = safeNum(
+    raw.purchasePrice ?? raw.costPrice ?? raw.unitCost,
+    0
   );
-  const sale = Number(
-    raw.salePrice ?? raw.retailPrice ?? raw.rate ?? purchase ?? 0
+  const sale = safeNum(
+    raw.salePrice ?? raw.retailPrice ?? raw.rate ?? purchase,
+    0
   );
   return {
-    salePrice: Number.isFinite(sale) ? sale : 0,
-    purchasePrice: Number.isFinite(purchase) ? purchase : 0,
+    salePrice: Math.max(0, sale),
+    purchasePrice: Math.max(0, purchase),
   };
 }
 
-export function getItemMinStock(item: InventoryItemRecord): number {
+export function getItemMinStock(
+  item: InventoryItemRecord,
+  settings?: ErpSettingsState
+): number {
   const raw = item as unknown as {
     minStock?: number;
     minStockLevel?: number;
     reorderLevel?: number;
     lowStockThreshold?: number;
   };
-  const val = Number(
+  const itemLevel = safeNum(
     raw.minStock ??
       raw.minStockLevel ??
       raw.reorderLevel ??
-      raw.lowStockThreshold ??
-      0
+      raw.lowStockThreshold,
+    Number.NaN
   );
-  return Number.isFinite(val) && val > 0 ? val : 0;
+  if (Number.isFinite(itemLevel) && itemLevel >= 0) {
+    return itemLevel;
+  }
+  return settings ? getEffectiveLowStockThreshold(settings) : 10;
 }
 
 export function parseValidDate(dateInput?: string): Date | null {
@@ -202,8 +224,11 @@ export function formatShortDay(date: Date): string {
 }
 
 export function formatSignedAmount(symbol: string, value: number): string {
-  const prefix = value > 0 ? "+" : value < 0 ? "-" : "";
-  return `${prefix}${symbol} ${Math.abs(value).toLocaleString()}`;
+  const clean = roundMoney(value);
+  const prefix = clean > 0 ? "+" : clean < 0 ? "-" : "";
+  return `${prefix}${symbol} ${Math.abs(clean).toLocaleString("en-PK", {
+    maximumFractionDigits: 2,
+  })}`;
 }
 
 export function calculateDashboardMetrics(params: {
@@ -223,7 +248,9 @@ export function calculateDashboardMetrics(params: {
 
   const scopedExpenses =
     whId !== "ALL"
-      ? (params.expenses || []).filter((exp) => exp.warehouseId === whId)
+      ? (params.expenses || []).filter(
+          (exp) => !exp.warehouseId || exp.warehouseId === whId
+        )
       : params.expenses || [];
 
   const scopedCustomers =
@@ -237,12 +264,12 @@ export function calculateDashboardMetrics(params: {
       : params.supplierAccounts || [];
 
   const totalSales = scopedInvoices.reduce(
-    (sum, inv) => sum + Number(inv.totals?.grandTotal || 0),
+    (sum, inv) => sum + safeNum(inv.totals?.grandTotal, 0),
     0
   );
 
   const totalExpenses = scopedExpenses.reduce(
-    (sum, exp) => sum + Number(exp.amount || 0),
+    (sum, exp) => sum + safeNum(exp.amount, 0),
     0
   );
 
@@ -259,12 +286,12 @@ export function calculateDashboardMetrics(params: {
   const invSummary = calculateInventorySummary(params.inventoryItems || [], whId);
 
   return {
-    totalSales: Number(totalSales.toFixed(2)),
+    totalSales: roundMoney(totalSales),
     totalInvoicesCount: scopedInvoices.length,
-    totalExpenses: Number(totalExpenses.toFixed(2)),
-    netCashFlow: Number((totalSales - totalExpenses).toFixed(2)),
-    customerReceivable: Number(customerReceivable.toFixed(2)),
-    supplierPayable: Number(supplierPayable.toFixed(2)),
+    totalExpenses: roundMoney(totalExpenses),
+    netCashFlow: roundMoney(totalSales - totalExpenses),
+    customerReceivable: roundMoney(customerReceivable),
+    supplierPayable: roundMoney(supplierPayable),
     activeSkus: invSummary.totalSkus,
     lowOrOutStockCount: invSummary.lowStockCount + invSummary.outOfStockCount,
   };
@@ -280,18 +307,23 @@ export function getRecentDashboardInvoices(
       ? (invoices || []).filter((inv) => inv.warehouseId === selectedWarehouseId)
       : invoices || [];
 
-  return scoped.slice(0, limit);
+  return scoped.slice(0, Math.max(0, limit));
 }
 
 export function getLowStockAlertItems(
   items: InventoryItemRecord[],
   selectedWarehouseId = "ALL",
-  limit = 6
+  limit = 6,
+  settings?: ErpSettingsState
 ): LowStockAlertItem[] {
+  const defaultThreshold = settings
+    ? getEffectiveLowStockThreshold(settings)
+    : 10;
+
   return (items || [])
     .map((item) => {
-      const qty = getItemTotalStock(item, selectedWarehouseId);
-      const reorderLevel = Number(item.reorderLevel ?? 5);
+      const qty = safeNum(getItemTotalStock(item, selectedWarehouseId), 0);
+      const reorderLevel = safeNum(item.reorderLevel, defaultThreshold);
       return {
         id: item.id,
         sku: item.sku,
@@ -303,7 +335,7 @@ export function getLowStockAlertItems(
       };
     })
     .filter((row) => row.qty <= row.reorderLevel)
-    .slice(0, limit);
+    .slice(0, Math.max(0, limit));
 }
 
 export function buildDashboardAnalytics(params: {
@@ -315,10 +347,16 @@ export function buildDashboardAnalytics(params: {
   selectedWarehouseId?: string;
   stockFilter?: DashboardStockFilterMode;
   metrics: DashboardMetrics;
+  settings?: ErpSettingsState;
 }): DashboardAnalytics {
   const whId = params.selectedWarehouseId || "ALL";
   const stockFilter = params.stockFilter || "all";
-  const { metrics } = params;
+  const { metrics, settings } = params;
+  const ext = settings as ExtendedSettingsState | undefined;
+  const showZeroAlerts = ext?.autoAlertOnZeroStock !== false;
+  const defaultMinStock = settings
+    ? getEffectiveLowStockThreshold(settings)
+    : 10;
 
   const scopedInvoices =
     whId !== "ALL"
@@ -340,7 +378,8 @@ export function buildDashboardAnalytics(params: {
   const baseStockAlerts = getLowStockAlertItems(
     params.inventoryItems || [],
     whId,
-    20
+    50,
+    settings
   );
 
   const itemById = new Map<string, InventoryItemRecord>();
@@ -348,24 +387,28 @@ export function buildDashboardAnalytics(params: {
     itemById.set(invItem.id, invItem);
   }
 
-  const enrichedStockAlerts: EnrichedStockAlertItem[] = baseStockAlerts.map(
-    (alert) => {
+  const enrichedStockAlerts: EnrichedStockAlertItem[] = baseStockAlerts
+    .map((alert) => {
       const matched = itemById.get(alert.id);
-      const minStock = matched ? getItemMinStock(matched) : 0;
+      const minStock = matched
+        ? getItemMinStock(matched, settings)
+        : alert.reorderLevel || defaultMinStock;
       return {
         ...alert,
         minStock,
         isOut: alert.qty <= 0,
       };
-    }
-  );
+    })
+    .filter((item) => (item.isOut ? showZeroAlerts : true));
 
   const knownIds = new Set(enrichedStockAlerts.map((a) => a.id));
   for (const invItem of params.inventoryItems || []) {
     if (knownIds.has(invItem.id)) continue;
-    const qty = getItemTotalStock(invItem, whId);
-    const minStock = getItemMinStock(invItem);
-    if (qty > 0 && minStock > 0 && qty <= minStock) {
+    const qty = safeNum(getItemTotalStock(invItem, whId), 0);
+    const minStock = getItemMinStock(invItem, settings);
+    const isOut = qty <= 0;
+    if (isOut && !showZeroAlerts) continue;
+    if (qty <= minStock && minStock >= 0) {
       const raw = invItem as unknown as {
         sku?: string;
         name?: string;
@@ -381,7 +424,7 @@ export function buildDashboardAnalytics(params: {
         reorderLevel: minStock,
         unit: raw.unit || "pcs",
         minStock,
-        isOut: false,
+        isOut,
       });
     }
   }
@@ -418,10 +461,10 @@ export function buildDashboardAnalytics(params: {
   let stockValue = 0;
   let stockCostValue = 0;
   for (const item of params.inventoryItems || []) {
-    const qty = Math.max(0, getItemTotalStock(item, whId));
+    const qty = Math.max(0, safeNum(getItemTotalStock(item, whId), 0));
     const { salePrice, purchasePrice } = getItemPricing(item);
-    stockValue += qty * Math.max(0, salePrice);
-    stockCostValue += qty * Math.max(0, purchasePrice);
+    stockValue += qty * salePrice;
+    stockCostValue += qty * purchasePrice;
   }
 
   const totalAlertCount = Math.max(
@@ -431,7 +474,10 @@ export function buildDashboardAnalytics(params: {
   const healthySkuCount = Math.max(0, metrics.activeSkus - totalAlertCount);
   const stockHealthPercent =
     metrics.activeSkus > 0
-      ? Math.round((healthySkuCount / metrics.activeSkus) * 100)
+      ? Math.min(
+          100,
+          Math.max(0, Math.round((healthySkuCount / metrics.activeSkus) * 100))
+        )
       : 100;
 
   let immediateCollection = 0;
@@ -441,7 +487,7 @@ export function buildDashboardAnalytics(params: {
 
   for (const inv of scopedInvoices) {
     const mode = inv.paymentMode || "cash";
-    const amt = Number(inv.totals?.grandTotal ?? 0);
+    const amt = safeNum(inv.totals?.grandTotal, 0);
     modeTotals.set(mode, (modeTotals.get(mode) ?? 0) + amt);
 
     if (mode === "creditAccount") {
@@ -460,10 +506,11 @@ export function buildDashboardAnalytics(params: {
         revenue: 0,
         qty: 0,
       };
-      prev.revenue += Number(
-        line.lineTotal ?? Number(line.qty || 0) * Number(line.unitPrice || 0)
+      prev.revenue += safeNum(
+        line.lineTotal,
+        safeNum(line.qty, 0) * safeNum(line.unitPrice, 0)
       );
-      prev.qty += Number(line.qty ?? 0);
+      prev.qty += safeNum(line.qty, 0);
       if (!prev.urduName && line.urduName) {
         prev.urduName = line.urduName;
       }
@@ -480,6 +527,7 @@ export function buildDashboardAnalytics(params: {
       : 0;
 
   const topSellingItems = Array.from(itemSalesMap.values())
+    .map((row) => ({ ...row, revenue: roundMoney(row.revenue) }))
     .sort((a, b) => b.revenue - a.revenue)
     .slice(0, 3);
 
@@ -487,7 +535,7 @@ export function buildDashboardAnalytics(params: {
     .map(([mode, amount]) => ({
       mode,
       label: getPaymentModeLabel(mode),
-      amount,
+      amount: roundMoney(amount),
       percent:
         metrics.totalSales > 0
           ? Math.min(100, Math.round((amount / metrics.totalSales) * 100))
@@ -502,27 +550,24 @@ export function buildDashboardAnalytics(params: {
           Math.round((metrics.totalExpenses / metrics.totalSales) * 100)
         )
       : metrics.totalExpenses > 0
-        ? 100
-        : 0;
+      ? 100
+      : 0;
 
-  const netLedgerPosition =
-    metrics.customerReceivable - metrics.supplierPayable;
+  const netLedgerPosition = roundMoney(
+    metrics.customerReceivable - metrics.supplierPayable
+  );
 
-  const topReceivables: TopReceivableRow[] = [...(params.customerAccounts || [])]
+  const scopedCustomers =
+    whId !== "ALL"
+      ? (params.customerAccounts || []).filter((c) => c.warehouseId === whId)
+      : params.customerAccounts || [];
+
+  const topReceivables: TopReceivableRow[] = scopedCustomers
     .map((acc) => {
-      const raw = acc as unknown as {
-        balance?: number;
-        receivable?: number;
-        name?: string;
-        customerName?: string;
-      };
-      const due =
-        typeof raw.receivable === "number"
-          ? raw.receivable
-          : Number(raw.balance ?? 0);
+      const due = roundMoney(getCustomerBalance(acc));
       return {
         id: acc.id,
-        name: raw.name || raw.customerName || "Customer",
+        name: acc.name || "Customer",
         due,
       };
     })
@@ -537,13 +582,13 @@ export function buildDashboardAnalytics(params: {
     const key = toDayKey(inv.dateIso);
     salesByDay.set(
       key,
-      (salesByDay.get(key) ?? 0) + Number(inv.totals?.grandTotal ?? 0)
+      (salesByDay.get(key) ?? 0) + safeNum(inv.totals?.grandTotal, 0)
     );
   }
 
   for (const exp of allScopedExpenses) {
     const key = toDayKey(exp.dateIso);
-    expByDay.set(key, (expByDay.get(key) ?? 0) + Number(exp.amount ?? 0));
+    expByDay.set(key, (expByDay.get(key) ?? 0) + safeNum(exp.amount, 0));
   }
 
   const daysSeries: SevenDayTrendPoint[] = [];
@@ -555,8 +600,8 @@ export function buildDashboardAnalytics(params: {
     daysSeries.push({
       key,
       label: formatShortDay(d),
-      sales: salesByDay.get(key) ?? 0,
-      expense: expByDay.get(key) ?? 0,
+      sales: roundMoney(salesByDay.get(key) ?? 0),
+      expense: roundMoney(expByDay.get(key) ?? 0),
     });
   }
 
@@ -565,20 +610,24 @@ export function buildDashboardAnalytics(params: {
     ...daysSeries.flatMap((d) => [d.sales, d.expense])
   );
 
-  const sevenDaySalesTotal = daysSeries.reduce((sum, d) => sum + d.sales, 0);
-  const sevenDayExpenseTotal = daysSeries.reduce((sum, d) => sum + d.expense, 0);
+  const sevenDaySalesTotal = roundMoney(
+    daysSeries.reduce((sum, d) => sum + d.sales, 0)
+  );
+  const sevenDayExpenseTotal = roundMoney(
+    daysSeries.reduce((sum, d) => sum + d.expense, 0)
+  );
 
   return {
     avgOrderValue,
-    stockValue,
-    stockCostValue,
+    stockValue: roundMoney(stockValue),
+    stockCostValue: roundMoney(stockCostValue),
     totalAlertCount,
     lowStockCount,
     outOfStockCount,
     healthySkuCount,
     stockHealthPercent,
-    immediateCollection,
-    creditSalesTotal,
+    immediateCollection: roundMoney(immediateCollection),
+    creditSalesTotal: roundMoney(creditSalesTotal),
     cashSharePercent,
     paymentBreakdown,
     topSellingItems,

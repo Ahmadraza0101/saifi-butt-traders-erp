@@ -46,6 +46,7 @@ import {
   ReportSortDirection,
   ReportSortKey,
   ReportTabKey,
+  resolveReportCompanyInfo,
   resolveReportSources,
   slicePaginatedRows,
   sortExpenseReportRows,
@@ -76,6 +77,10 @@ export const ReportsUi: React.FC<ReportsUiProps> = ({
 }) => {
   const locked = isPaidServiceLocked(settings);
   const currencySymbol = getCurrencySymbol(settings);
+  const companyInfo = useMemo(
+    () => resolveReportCompanyInfo(settings),
+    [settings]
+  );
 
   const {
     invoices,
@@ -370,7 +375,16 @@ export const ReportsUi: React.FC<ReportsUiProps> = ({
       {/* Print Context Header */}
       <div className="hidden print:flex items-center justify-between pb-2 mb-1 border-b border-slate-300 text-xs text-slate-900">
         <div>
-          <div className="font-bold text-sm">{activeReportLabel}</div>
+          <div className="font-bold text-sm">
+            {companyInfo.name} — {activeReportLabel}
+          </div>
+          {(companyInfo.phone || companyInfo.address) && (
+            <div className="text-[11px] text-slate-700">
+              {[companyInfo.phone, companyInfo.address]
+                .filter(Boolean)
+                .join(" · ")}
+            </div>
+          )}
           <div className="text-[11px]">
             {warehouseLabel} · {activeSlice.totalCount.toLocaleString("en-PK")}{" "}
             {activeSlice.totalCount === 1 ? "record" : "records"}
@@ -1163,6 +1177,11 @@ export const ReportsUi: React.FC<ReportsUiProps> = ({
               <span className="font-mono text-[10px] text-slate-400 tabular-nums">
                 ({activeSlice.startIndex}–{activeSlice.endIndex} of{" "}
                 {activeSlice.totalCount.toLocaleString("en-PK")})
+              </span>
+            )}
+            {companyInfo.footer && (
+              <span className="hidden print:inline font-mono text-[10px] text-slate-700">
+                · {companyInfo.footer}
               </span>
             )}
           </div>

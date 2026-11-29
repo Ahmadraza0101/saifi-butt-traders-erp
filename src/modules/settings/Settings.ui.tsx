@@ -1,20 +1,24 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Building2,
   CheckCircle2,
   CreditCard,
   Database,
+  Download,
   LogOut,
   MapPin,
   PackageCheck,
   Percent,
   Plus,
   Receipt,
+  RotateCcw,
   Save,
   ShieldCheck,
   Trash2,
+  Undo2,
+  Upload,
   UserCog,
   Users,
 } from "lucide-react";
@@ -40,17 +44,23 @@ import {
   Warehouse,
 } from "@/types/erp.types";
 import {
+  cloneSettingsState,
   createEmptyRole,
   createEmptySalesAgent,
   createEmptySystemUser,
   createEmptyWarehouse,
+  CreditLimitBehavior,
   DEFAULT_ERP_SETTINGS,
   deleteRoleById,
   deleteSalesAgentById,
   deleteSystemUserById,
   deleteWarehouseById,
   exportSettingsJson,
+  ExtendedSettingsState,
+  formatInvoiceNumberPreview,
+  InvoiceNumberPattern,
   parseImportedSettingsJson,
+  parseInputNumber,
   SettingsSectionId,
   toggleRoleAction,
   toggleRoleTabAllowed,
@@ -59,13 +69,14 @@ import {
   upsertSalesAgent,
   upsertSystemUser,
   upsertWarehouse,
-  validateSettings,
+  validateSettingsDetailed,
+  ValidationIssue,
 } from "./Settings.logic";
 
 interface SettingsUiProps {
   settings: ErpSettingsState;
   onChangeSettings: (next: ErpSettingsState) => void;
-  onSaveSettings: (next: ErpSettingsState) => void;
+  onSaveSettings: (next: ErpSettingsState) => boolean | void;
   onLogout: () => void;
 }
 
@@ -90,6 +101,21 @@ const SECTION_ITEMS: {
 
 const ACTION_KEYS: PermissionAction[] = ["view", "create", "edit", "delete"];
 
+const MONTH_OPTIONS = [
+  { value: "1", label: "January" },
+  { value: "2", label: "February" },
+  { value: "3", label: "March" },
+  { value: "4", label: "April" },
+  { value: "5", label: "May" },
+  { value: "6", label: "June" },
+  { value: "7", label: "July" },
+  { value: "8", label: "August" },
+  { value: "9", label: "September" },
+  { value: "10", label: "October" },
+  { value: "11", label: "November" },
+  { value: "12", label: "December" },
+];
+
 export const SettingsUi: React.FC<SettingsUiProps> = ({
   settings,
   onChangeSettings,
@@ -104,92 +130,218 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
     settings.roles[0]?.id ?? ""
   );
   const [backupText, setBackupText] = useState<string>("");
-  const [errors, setErrors] = useState<string[]>([]);
+  const [issues, setIssues] = useState<ValidationIssue[]>([]);
+  const [savedNotice, setSavedNotice] = useState<string>("Settings saved");
   const [savedOpen, setSavedOpen] = useState<boolean>(false);
+  const [confirmResetOpen, setConfirmResetOpen] = useState<boolean>(false);
+  const [confirmLogoutOpen, setConfirmLogoutOpen] = useState<boolean>(false);
+  const [confirmDeleteRoleId, setConfirmDeleteRoleId] = useState<string | null>(
+    null
+  );
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [isDirty, setIsDirty] = useState<boolean>(false);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const baselineRef = useRef<ExtendedSettingsState>(
+    cloneSettingsState(settings as ExtendedSettingsState)
+  );
+  const extSettings = settings as ExtendedSettingsState;
+
+  useEffect(() => {
+    if (!isDirty) {
+      baselineRef.current = cloneSettingsState(extSettings);
+    }
+  }, [extSettings, isDirty]);
+
+  useEffect(() => {
+    if (!settings.roles.some((r) => r.id === selectedRoleId)) {
+      setSelectedRoleId(settings.roles[0]?.id ?? "");
+    }
+  }, [settings.roles, selectedRoleId]);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [isDirty]);
+
+  const markDirtyChange = (next: ExtendedSettingsState) => {
+    setIsDirty(true);
+    onChangeSettings(cloneSettingsState(next));
+  };
+
+  const handleDiscardChanges = () => {
+    const reverted = cloneSettingsState(baselineRef.current);
+    setIssues([]);
+    setConfirmDeleteId(null);
+    setConfirmDeleteRoleId(null);
+    setIsDirty(false);
+    onChangeSettings(reverted);
+  };
+
+  const commitSave = (
+    payload: ExtendedSettingsState,
+    successMessage: string
+  ): boolean => {
+    if (isSaving) return false;
+    setIsSaving(true);
+    try {
+      const cloned = cloneSettingsState(payload);
+      const result = onSaveSettings(cloned);
+      if (result === false) {
+        setIssues([
+          {
+            message: "Unable to save settings. Check storage or parent handler.",
+            section: "security-backup",
+          },
+        ]);
+        return false;
+      }
+      baselineRef.current = cloneSettingsState(cloned);
+      setIssues([]);
+      setSavedNotice(successMessage);
+      setIsDirty(false);
+      setSavedOpen(true);
+      return true;
+    } catch (err) {
+      const errMsg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Unexpected error while saving settings.";
+      setIssues([{ message: errMsg, section: "security-backup" }]);
+      return false;
+    } finally {
+      setIsSaving(false);
+    }
+  };
 
   const activeRole =
     settings.roles.find((r) => r.id === selectedRoleId) ?? settings.roles[0];
 
   const handleSave = () => {
-    const validationErrors = validateSettings(settings);
-    if (validationErrors.length > 0) {
-      setErrors(validationErrors);
+    const validationIssues = validateSettingsDetailed(settings);
+    if (validationIssues.length > 0) {
+      setIssues(validationIssues);
       return;
     }
-    setErrors([]);
-    onSaveSettings(settings);
-    setSavedOpen(true);
+    commitSave(extSettings, "Settings saved");
+  };
+
+  const handleRequestLogout = () => {
+    if (settings.security.requireConfirmOnLogout || isDirty) {
+      setConfirmLogoutOpen(true);
+      return;
+    }
+    onLogout();
   };
 
   const handleAddWarehouse = () => {
     const fresh = createEmptyWarehouse();
-    onChangeSettings({
-      ...settings,
+    markDirtyChange({
+      ...extSettings,
       warehouses: upsertWarehouse(settings.warehouses, fresh),
     });
   };
 
   const handleUpdateWarehouse = (updated: Warehouse) => {
-    onChangeSettings({
-      ...settings,
+    markDirtyChange({
+      ...extSettings,
       warehouses: upsertWarehouse(settings.warehouses, updated),
     });
   };
 
   const handleRemoveWarehouse = (id: string) => {
-    onChangeSettings({
-      ...settings,
-      warehouses: deleteWarehouseById(settings.warehouses, id),
+    const remainingWarehouses = deleteWarehouseById(settings.warehouses, id);
+    const fallbackWh =
+      remainingWarehouses.find((w) => w.isActive)?.id ??
+      remainingWarehouses[0]?.id ??
+      "ALL_PAKISTAN";
+    const nextDefaultWh =
+      extSettings.defaultWarehouseId === id
+        ? remainingWarehouses.find((w) => w.isActive)?.id ??
+          remainingWarehouses[0]?.id ??
+          ""
+        : extSettings.defaultWarehouseId;
+
+    const nextUsers = settings.users.map((u) =>
+      u.assignedWarehouseId === id
+        ? { ...u, assignedWarehouseId: fallbackWh }
+        : u
+    );
+    const nextAgents = settings.salesAgents.map((a) =>
+      a.assignedWarehouseId === id
+        ? { ...a, assignedWarehouseId: fallbackWh }
+        : a
+    );
+    setConfirmDeleteId(null);
+    markDirtyChange({
+      ...extSettings,
+      defaultWarehouseId: nextDefaultWh,
+      warehouses: remainingWarehouses,
+      users: nextUsers,
+      salesAgents: nextAgents,
     });
   };
 
   const handleAddRole = () => {
     const fresh = createEmptyRole();
-    onChangeSettings({
-      ...settings,
+    markDirtyChange({
+      ...extSettings,
       roles: upsertRole(settings.roles, fresh),
     });
     setSelectedRoleId(fresh.id);
   };
 
   const handleUpdateRole = (updated: UserRole) => {
-    onChangeSettings({
-      ...settings,
+    markDirtyChange({
+      ...extSettings,
       roles: upsertRole(settings.roles, updated),
     });
   };
 
   const handleRemoveRole = (id: string) => {
     const nextRoles = deleteRoleById(settings.roles, id);
-    onChangeSettings({
-      ...settings,
+    const fallbackRoleId = nextRoles[0]?.id ?? "role-admin";
+    const nextUsers = settings.users.map((u) =>
+      u.roleId === id ? { ...u, roleId: fallbackRoleId } : u
+    );
+    setConfirmDeleteRoleId(null);
+    markDirtyChange({
+      ...extSettings,
       roles: nextRoles,
+      users: nextUsers,
     });
     if (selectedRoleId === id) {
-      setSelectedRoleId(nextRoles[0]?.id ?? "");
+      setSelectedRoleId(fallbackRoleId);
     }
   };
 
   const handleAddUser = () => {
     const defaultRole = settings.roles[0]?.id ?? "role-admin";
-    const defaultWh = settings.warehouses[0]?.id ?? "ALL_PAKISTAN";
+    const defaultWh = extSettings.defaultWarehouseId || "ALL_PAKISTAN";
     const fresh = createEmptySystemUser(defaultRole, defaultWh);
-    onChangeSettings({
-      ...settings,
+    markDirtyChange({
+      ...extSettings,
       users: upsertSystemUser(settings.users, fresh),
     });
   };
 
   const handleUpdateUser = (updated: SystemUser) => {
-    onChangeSettings({
-      ...settings,
+    markDirtyChange({
+      ...extSettings,
       users: upsertSystemUser(settings.users, updated),
     });
   };
 
   const handleRemoveUser = (id: string) => {
-    onChangeSettings({
-      ...settings,
+    setConfirmDeleteId(null);
+    markDirtyChange({
+      ...extSettings,
       users: deleteSystemUserById(settings.users, id),
     });
   };
@@ -199,121 +351,251 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
     field: "defaultDiscountPercent" | "creditDays" | "maxCreditLimit",
     value: number
   ) => {
-    onChangeSettings({
-      ...settings,
-      priceTiers: updatePriceTier(settings.priceTiers, key, { [field]: value }),
+    markDirtyChange({
+      ...extSettings,
+      priceTiers: updatePriceTier(settings.priceTiers, key, {
+        [field]: Number.isFinite(value) ? value : 0,
+      }),
     });
   };
 
   const handleAddAgent = () => {
-    const defaultWh = settings.warehouses[0]?.id ?? "";
+    const defaultWh = extSettings.defaultWarehouseId || "";
     const fresh = createEmptySalesAgent(defaultWh);
-    onChangeSettings({
-      ...settings,
+    markDirtyChange({
+      ...extSettings,
       salesAgents: upsertSalesAgent(settings.salesAgents, fresh),
     });
   };
 
   const handleUpdateAgent = (updated: SalesAgent) => {
-    onChangeSettings({
-      ...settings,
+    markDirtyChange({
+      ...extSettings,
       salesAgents: upsertSalesAgent(settings.salesAgents, updated),
     });
   };
 
   const handleRemoveAgent = (id: string) => {
-    onChangeSettings({
-      ...settings,
+    setConfirmDeleteId(null);
+    markDirtyChange({
+      ...extSettings,
       salesAgents: deleteSalesAgentById(settings.salesAgents, id),
     });
   };
 
   const handleExportBackup = () => {
-    setBackupText(exportSettingsJson(settings));
+    const exportedAt = new Date().toISOString();
+    const withTimestamp: ExtendedSettingsState = {
+      ...extSettings,
+      lastBackupAtIso: exportedAt,
+    };
+    const json = exportSettingsJson(withTimestamp);
+    setBackupText(json);
+    onChangeSettings(cloneSettingsState(withTimestamp));
+    try {
+      onSaveSettings(cloneSettingsState(withTimestamp));
+      baselineRef.current = cloneSettingsState(withTimestamp);
+    } catch {
+      // keep exported text usable even if parent save fails
+    }
+    try {
+      const blob = new Blob([json], { type: "application/json;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `sbt-erp-settings-${exportedAt.slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      // textarea fallback remains available
+    }
+    setSavedNotice("Backup exported & timestamp recorded");
+    setSavedOpen(true);
+  };
+
+  const handleFileImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === "string" ? reader.result : "";
+      setBackupText(text);
+    };
+    reader.onerror = () => {
+      setIssues([
+        {
+          message: "Failed to read selected backup file.",
+          section: "security-backup",
+        },
+      ]);
+    };
+    reader.readAsText(file);
+    e.target.value = "";
   };
 
   const handleImportBackup = () => {
-    const imported = parseImportedSettingsJson(backupText);
-    if (!imported) {
-      setErrors(["Invalid JSON backup data."]);
+    if (!backupText.trim()) {
+      setIssues([
+        {
+          message: "Paste JSON backup or select a backup file first.",
+          section: "security-backup",
+        },
+      ]);
       return;
     }
-    setErrors([]);
-    onChangeSettings(imported);
-    onSaveSettings(imported);
-    setSavedOpen(true);
+    const imported = parseImportedSettingsJson(backupText);
+    if (!imported) {
+      setIssues([
+        {
+          message: "Invalid JSON backup format.",
+          section: "security-backup",
+        },
+      ]);
+      return;
+    }
+    const validationIssues = validateSettingsDetailed(imported);
+    if (validationIssues.length > 0) {
+      setIssues(validationIssues);
+      return;
+    }
+    const finalized: ExtendedSettingsState = {
+      ...(imported as ExtendedSettingsState),
+      lastBackupAtIso: new Date().toISOString(),
+    };
+    onChangeSettings(cloneSettingsState(finalized));
+    if (commitSave(finalized, "Backup imported & applied")) {
+      setBackupText("");
+    }
   };
 
   const handleResetDefaults = () => {
-    onChangeSettings(DEFAULT_ERP_SETTINGS);
-    onSaveSettings(DEFAULT_ERP_SETTINGS);
-    setSelectedRoleId(DEFAULT_ERP_SETTINGS.roles[0]?.id ?? "");
-    setSavedOpen(true);
+    setConfirmResetOpen(false);
+    const freshDefaults = cloneSettingsState(DEFAULT_ERP_SETTINGS);
+    onChangeSettings(freshDefaults);
+    if (commitSave(freshDefaults, "Default settings restored")) {
+      setSelectedRoleId(freshDefaults.roles[0]?.id ?? "");
+    }
   };
 
-  const filteredWarehouses = settings.warehouses.filter((w) => {
+  const filteredWarehouses = useMemo(() => {
     const q = warehouseSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      w.name.toLowerCase().includes(q) ||
-      w.city.toLowerCase().includes(q) ||
-      w.code.toLowerCase().includes(q) ||
-      w.managerName.toLowerCase().includes(q)
+    if (!q) return settings.warehouses;
+    return settings.warehouses.filter(
+      (w) =>
+        w.name.toLowerCase().includes(q) ||
+        w.city.toLowerCase().includes(q) ||
+        w.code.toLowerCase().includes(q) ||
+        w.managerName.toLowerCase().includes(q)
     );
-  });
+  }, [settings.warehouses, warehouseSearch]);
 
-  const filteredAgents = settings.salesAgents.filter((a) => {
+  const filteredAgents = useMemo(() => {
     const q = agentSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      a.name.toLowerCase().includes(q) ||
-      a.role.toLowerCase().includes(q) ||
-      a.assignedRegions.toLowerCase().includes(q)
+    if (!q) return settings.salesAgents;
+    return settings.salesAgents.filter(
+      (a) =>
+        a.name.toLowerCase().includes(q) ||
+        a.role.toLowerCase().includes(q) ||
+        a.assignedRegions.toLowerCase().includes(q)
     );
-  });
+  }, [settings.salesAgents, agentSearch]);
 
-  const filteredUsers = settings.users.filter((u) => {
+  const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      u.fullName.toLowerCase().includes(q) ||
-      (u.username ?? "").toLowerCase().includes(q) ||
-      (u.email ?? "").toLowerCase().includes(q) ||
-      (u.phone ?? "").toLowerCase().includes(q)
+    if (!q) return settings.users;
+    return settings.users.filter(
+      (u) =>
+        u.fullName.toLowerCase().includes(q) ||
+        (u.username ?? "").toLowerCase().includes(q) ||
+        (u.email ?? "").toLowerCase().includes(q) ||
+        (u.phone ?? "").toLowerCase().includes(q)
     );
-  });
+  }, [settings.users, userSearch]);
 
-  const warehouseOptions = settings.warehouses.map((w) => ({
-    value: w.id,
-    label: w.name || w.code,
-  }));
+  const warehouseOptions = useMemo(
+    () =>
+      settings.warehouses.map((w) => ({
+        value: w.id,
+        label: w.name || w.code,
+      })),
+    [settings.warehouses]
+  );
 
-  const userWarehouseOptions = [
-    { value: "ALL_PAKISTAN", label: "All Pakistan" },
-    ...warehouseOptions,
-  ];
+  const userWarehouseOptions = useMemo(
+    () => [{ value: "ALL_PAKISTAN", label: "All Pakistan" }, ...warehouseOptions],
+    [warehouseOptions]
+  );
 
-  const roleOptions = settings.roles.map((r) => ({
-    value: r.id,
-    label: r.name || r.id,
-  }));
+  const roleOptions = useMemo(
+    () =>
+      settings.roles.map((r) => ({
+        value: r.id,
+        label: r.name || r.id,
+      })),
+    [settings.roles]
+  );
+
+  const firstIssueSection = issues[0]?.section;
+  const firstIssueSectionLabel =
+    SECTION_ITEMS.find((s) => s.id === firstIssueSection)?.label ?? "";
+
+  const invoicePreview = useMemo(() => {
+    const preferredWh =
+      settings.warehouses.find((w) => w.id === extSettings.defaultWarehouseId) ||
+      settings.warehouses.find((w) => w.isActive) ||
+      settings.warehouses[0];
+    const prefix = preferredWh?.invoicePrefix || "SBT-LHR";
+    return formatInvoiceNumberPreview(
+      prefix,
+      settings.billing.nextInvoiceSequence,
+      extSettings.invoiceNumberPattern,
+      extSettings.invoiceSequencePadLength
+    );
+  }, [
+    settings.warehouses,
+    extSettings.defaultWarehouseId,
+    settings.billing.nextInvoiceSequence,
+    extSettings.invoiceNumberPattern,
+    extSettings.invoiceSequencePadLength,
+  ]);
+
+  const activePaymentCount = useMemo(
+    () => Object.values(settings.paymentMethods).filter(Boolean).length,
+    [settings.paymentMethods]
+  );
 
   return (
     <div className="h-full min-h-0">
       <ModalDialog
-        open={errors.length > 0}
-        onClose={() => setErrors([])}
+        open={issues.length > 0}
+        onClose={() => setIssues([])}
         maxWidthClass="max-w-md"
         footer={
-          <ActionButton variant="primary" onClick={() => setErrors([])}>
-            OK
-          </ActionButton>
+          <div className="flex items-center gap-2">
+            {firstIssueSection && firstIssueSection !== activeSection && (
+              <ActionButton
+                variant="secondary"
+                onClick={() => {
+                  setActiveSection(firstIssueSection);
+                  setIssues([]);
+                }}
+              >
+                Go to {firstIssueSectionLabel}
+              </ActionButton>
+            )}
+            <ActionButton variant="primary" onClick={() => setIssues([])}>
+              OK
+            </ActionButton>
+          </div>
         }
       >
-        <div className="space-y-2 text-xs">
-          {errors.map((err) => (
-            <div key={err} style={{ color: "var(--sbt-danger)" }}>
-              {err}
+        <div className="space-y-1.5 text-xs">
+          {issues.map((issue, idx) => (
+            <div
+              key={`${issue.section}-${idx}`}
+              style={{ color: "var(--sbt-danger)" }}
+            >
+              {issue.message}
             </div>
           ))}
         </div>
@@ -334,7 +616,66 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
             style={{ color: "var(--sbt-success)" }}
             className="h-4 w-4 shrink-0"
           />
-          <span>Settings saved</span>
+          <span>{savedNotice}</span>
+        </div>
+      </ModalDialog>
+
+      <ModalDialog
+        open={confirmResetOpen}
+        onClose={() => setConfirmResetOpen(false)}
+        maxWidthClass="max-w-sm"
+        footer={
+          <div className="flex items-center gap-2">
+            <ActionButton
+              variant="secondary"
+              onClick={() => setConfirmResetOpen(false)}
+            >
+              Cancel
+            </ActionButton>
+            <ActionButton
+              variant="danger"
+              disabled={isSaving}
+              onClick={handleResetDefaults}
+            >
+              Reset All
+            </ActionButton>
+          </div>
+        }
+      >
+        <div className="text-xs leading-relaxed">
+          Reset all company, warehouse, role, tax, and inventory settings back to
+          default values?
+        </div>
+      </ModalDialog>
+
+      <ModalDialog
+        open={confirmLogoutOpen}
+        onClose={() => setConfirmLogoutOpen(false)}
+        maxWidthClass="max-w-sm"
+        footer={
+          <div className="flex items-center gap-2">
+            <ActionButton
+              variant="secondary"
+              onClick={() => setConfirmLogoutOpen(false)}
+            >
+              Stay Signed In
+            </ActionButton>
+            <ActionButton
+              variant="danger"
+              onClick={() => {
+                setConfirmLogoutOpen(false);
+                onLogout();
+              }}
+            >
+              Logout
+            </ActionButton>
+          </div>
+        }
+      >
+        <div className="text-xs leading-relaxed">
+          {isDirty
+            ? "You have unsaved changes. Are you sure you want to logout now?"
+            : "Are you sure you want to logout from your current session?"}
         </div>
       </ModalDialog>
 
@@ -349,7 +690,11 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                   variant={isSelected ? "primary" : "secondary"}
                   icon={item.icon}
                   fullWidth
-                  onClick={() => setActiveSection(item.id)}
+                  onClick={() => {
+                    setConfirmDeleteId(null);
+                    setConfirmDeleteRoleId(null);
+                    setActiveSection(item.id);
+                  }}
                   className="justify-start px-3 py-1.5 text-xs"
                 >
                   {item.label}
@@ -359,21 +704,41 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           </div>
 
           <div className="shrink-0 space-y-1.5 pt-1">
+            {isDirty && (
+              <div className="flex items-center justify-between gap-1 px-1">
+                <span
+                  style={{ color: "#fbbf24" }}
+                  className="text-[11px] font-medium"
+                >
+                  Unsaved changes
+                </span>
+                <button
+                  type="button"
+                  onClick={handleDiscardChanges}
+                  className="inline-flex items-center gap-1 text-[11px] underline opacity-80 hover:opacity-100"
+                >
+                  <Undo2 className="h-3 w-3" />
+                  Discard
+                </button>
+              </div>
+            )}
+
             <ActionButton
               variant="success"
               icon={<Save className="h-3.5 w-3.5" />}
               fullWidth
+              disabled={isSaving}
               onClick={handleSave}
               className="py-2 text-xs"
             >
-              Save Settings
+              {isSaving ? "Saving..." : "Save Settings"}
             </ActionButton>
 
             <ActionButton
               variant="secondary"
               icon={<LogOut className="h-3.5 w-3.5" />}
               fullWidth
-              onClick={onLogout}
+              onClick={handleRequestLogout}
               className="py-1.5 text-xs"
             >
               Logout
@@ -388,50 +753,50 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
               <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
                 <TextInput
                   label="Business Name"
-                  value={settings.company.name}
+                  value={settings.company.name ?? ""}
                   onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
+                    markDirtyChange({
+                      ...extSettings,
                       company: { ...settings.company, name: e.target.value },
                     })
                   }
                 />
                 <TextInput
                   label="Tagline / Line of Business"
-                  value={settings.company.tagline}
+                  value={settings.company.tagline ?? ""}
                   onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
+                    markDirtyChange({
+                      ...extSettings,
                       company: { ...settings.company, tagline: e.target.value },
                     })
                   }
                 />
                 <TextInput
                   label="NTN Number"
-                  value={settings.company.ntn}
+                  value={settings.company.ntn ?? ""}
                   onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
+                    markDirtyChange({
+                      ...extSettings,
                       company: { ...settings.company, ntn: e.target.value },
                     })
                   }
                 />
                 <TextInput
                   label="STRN / Sales Tax Reg"
-                  value={settings.company.strn}
+                  value={settings.company.strn ?? ""}
                   onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
+                    markDirtyChange({
+                      ...extSettings,
                       company: { ...settings.company, strn: e.target.value },
                     })
                   }
                 />
                 <TextInput
                   label="Phone / WhatsApp"
-                  value={settings.company.phone}
+                  value={settings.company.phone ?? ""}
                   onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
+                    markDirtyChange({
+                      ...extSettings,
                       company: { ...settings.company, phone: e.target.value },
                     })
                   }
@@ -439,10 +804,10 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                 <TextInput
                   label="Email"
                   type="email"
-                  value={settings.company.email}
+                  value={settings.company.email ?? ""}
                   onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
+                    markDirtyChange({
+                      ...extSettings,
                       company: { ...settings.company, email: e.target.value },
                     })
                   }
@@ -451,10 +816,10 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
 
               <TextInput
                 label="Head Office Address"
-                value={settings.company.headOfficeAddress}
+                value={settings.company.headOfficeAddress ?? ""}
                 onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
+                  markDirtyChange({
+                    ...extSettings,
                     company: {
                       ...settings.company,
                       headOfficeAddress: e.target.value,
@@ -466,10 +831,10 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
               <TextAreaInput
                 label="Invoice Footer Terms"
                 rows={2}
-                value={settings.company.invoiceFooterNote}
+                value={settings.company.invoiceFooterNote ?? ""}
                 onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
+                  markDirtyChange({
+                    ...extSettings,
                     company: {
                       ...settings.company,
                       invoiceFooterNote: e.target.value,
@@ -485,12 +850,25 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
             <div className="space-y-4">
               <ToolbarRow
                 left={
-                  <SearchBar
-                    value={warehouseSearch}
-                    onChange={setWarehouseSearch}
-                    placeholder="Search warehouse, city, code, or manager..."
-                    className="w-full sm:w-72"
-                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SearchBar
+                      value={warehouseSearch}
+                      onChange={setWarehouseSearch}
+                      placeholder="Search warehouse, city, code, or manager..."
+                      className="w-full sm:w-64"
+                    />
+                    <SelectInput
+                      value={extSettings.defaultWarehouseId ?? ""}
+                      onChange={(e) =>
+                        markDirtyChange({
+                          ...extSettings,
+                          defaultWarehouseId: e.target.value,
+                        })
+                      }
+                      options={warehouseOptions}
+                      className="w-full sm:w-48"
+                    />
+                  </div>
                 }
                 right={
                   <ActionButton
@@ -504,95 +882,147 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
               />
 
               <div className="space-y-3">
-                {filteredWarehouses.map((wh) => (
-                  <SurfaceCard key={wh.id} subtle className="space-y-3">
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-                      <TextInput
-                        label="Warehouse Name"
-                        compactLabel
-                        value={wh.name}
-                        onChange={(e) =>
-                          handleUpdateWarehouse({ ...wh, name: e.target.value })
-                        }
-                      />
-                      <TextInput
-                        label="City"
-                        compactLabel
-                        value={wh.city}
-                        onChange={(e) =>
-                          handleUpdateWarehouse({ ...wh, city: e.target.value })
-                        }
-                      />
-                      <TextInput
-                        label="Short Code"
-                        compactLabel
-                        value={wh.code}
-                        onChange={(e) =>
-                          handleUpdateWarehouse({
-                            ...wh,
-                            code: e.target.value.toUpperCase(),
-                          })
-                        }
-                      />
-                      <TextInput
-                        label="Invoice Prefix"
-                        compactLabel
-                        value={wh.invoicePrefix}
-                        onChange={(e) =>
-                          handleUpdateWarehouse({
-                            ...wh,
-                            invoicePrefix: e.target.value.toUpperCase(),
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 items-end">
-                      <TextInput
-                        label="Manager Name"
-                        compactLabel
-                        value={wh.managerName}
-                        onChange={(e) =>
-                          handleUpdateWarehouse({
-                            ...wh,
-                            managerName: e.target.value,
-                          })
-                        }
-                      />
-                      <TextInput
-                        label="Manager Contact"
-                        compactLabel
-                        value={wh.managerPhone}
-                        onChange={(e) =>
-                          handleUpdateWarehouse({
-                            ...wh,
-                            managerPhone: e.target.value,
-                          })
-                        }
-                      />
-                      <div className="flex items-center justify-between gap-2 pb-1">
-                        <CheckboxField
-                          label="Active"
-                          checked={wh.isActive}
+                {filteredWarehouses.map((wh) => {
+                  const confirming = confirmDeleteId === wh.id;
+                  const isDefaultWh = extSettings.defaultWarehouseId === wh.id;
+                  return (
+                    <SurfaceCard key={wh.id} subtle className="space-y-3">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                        <TextInput
+                          label="Warehouse Name"
+                          compactLabel
+                          value={wh.name ?? ""}
                           onChange={(e) =>
                             handleUpdateWarehouse({
                               ...wh,
-                              isActive: e.target.checked,
+                              name: e.target.value,
                             })
                           }
                         />
-                        <ActionButton
-                          variant="danger"
-                          icon={<Trash2 className="h-3.5 w-3.5" />}
-                          onClick={() => handleRemoveWarehouse(wh.id)}
-                          className="px-2.5 py-1"
-                        >
-                          Remove
-                        </ActionButton>
+                        <TextInput
+                          label="City"
+                          compactLabel
+                          value={wh.city ?? ""}
+                          onChange={(e) =>
+                            handleUpdateWarehouse({
+                              ...wh,
+                              city: e.target.value,
+                            })
+                          }
+                        />
+                        <TextInput
+                          label="Short Code"
+                          compactLabel
+                          value={wh.code ?? ""}
+                          onChange={(e) =>
+                            handleUpdateWarehouse({
+                              ...wh,
+                              code: e.target.value.toUpperCase(),
+                            })
+                          }
+                        />
+                        <TextInput
+                          label="Invoice Prefix"
+                          compactLabel
+                          value={wh.invoicePrefix ?? ""}
+                          onChange={(e) =>
+                            handleUpdateWarehouse({
+                              ...wh,
+                              invoicePrefix: e.target.value.toUpperCase(),
+                            })
+                          }
+                        />
                       </div>
-                    </div>
-                  </SurfaceCard>
-                ))}
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-4 items-end">
+                        <TextInput
+                          label="Manager Name"
+                          compactLabel
+                          value={wh.managerName ?? ""}
+                          onChange={(e) =>
+                            handleUpdateWarehouse({
+                              ...wh,
+                              managerName: e.target.value,
+                            })
+                          }
+                        />
+                        <TextInput
+                          label="Manager Contact"
+                          compactLabel
+                          value={wh.managerPhone ?? ""}
+                          onChange={(e) =>
+                            handleUpdateWarehouse({
+                              ...wh,
+                              managerPhone: e.target.value,
+                            })
+                          }
+                        />
+                        <TextInput
+                          label="Street / Depot Address"
+                          compactLabel
+                          value={wh.address ?? ""}
+                          onChange={(e) =>
+                            handleUpdateWarehouse({
+                              ...wh,
+                              address: e.target.value,
+                            })
+                          }
+                        />
+                        <div className="flex items-center justify-between gap-2 pb-1">
+                          <div className="flex items-center gap-3">
+                            <CheckboxField
+                              label="Active"
+                              checked={Boolean(wh.isActive)}
+                              onChange={(e) =>
+                                handleUpdateWarehouse({
+                                  ...wh,
+                                  isActive: e.target.checked,
+                                })
+                              }
+                            />
+                            <CheckboxField
+                              label="Default"
+                              checked={isDefaultWh}
+                              onChange={() =>
+                                markDirtyChange({
+                                  ...extSettings,
+                                  defaultWarehouseId: wh.id,
+                                })
+                              }
+                            />
+                          </div>
+                          {confirming ? (
+                            <div className="flex items-center gap-1">
+                              <ActionButton
+                                variant="danger"
+                                onClick={() => handleRemoveWarehouse(wh.id)}
+                                className="px-2 py-1"
+                              >
+                                Confirm
+                              </ActionButton>
+                              <ActionButton
+                                variant="secondary"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-2 py-1"
+                              >
+                                No
+                              </ActionButton>
+                            </div>
+                          ) : (
+                            <ActionButton
+                              variant="danger"
+                              icon={<Trash2 className="h-3.5 w-3.5" />}
+                              onClick={() => setConfirmDeleteId(wh.id)}
+                              className="px-2.5 py-1"
+                            >
+                              Remove
+                            </ActionButton>
+                          )}
+                        </div>
+                      </div>
+                    </SurfaceCard>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -604,7 +1034,10 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                 left={
                   <SelectInput
                     value={activeRole?.id ?? ""}
-                    onChange={(e) => setSelectedRoleId(e.target.value)}
+                    onChange={(e) => {
+                      setConfirmDeleteRoleId(null);
+                      setSelectedRoleId(e.target.value);
+                    }}
                     options={roleOptions}
                     className="w-full sm:w-60"
                   />
@@ -612,13 +1045,30 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                 right={
                   <div className="flex items-center gap-2">
                     {activeRole && !activeRole.isSystemRole && (
-                      <ActionButton
-                        variant="danger"
-                        icon={<Trash2 className="h-3.5 w-3.5" />}
-                        onClick={() => handleRemoveRole(activeRole.id)}
-                      >
-                        Delete Role
-                      </ActionButton>
+                      confirmDeleteRoleId === activeRole.id ? (
+                        <div className="flex items-center gap-1.5">
+                          <ActionButton
+                            variant="danger"
+                            onClick={() => handleRemoveRole(activeRole.id)}
+                          >
+                            Confirm Delete
+                          </ActionButton>
+                          <ActionButton
+                            variant="secondary"
+                            onClick={() => setConfirmDeleteRoleId(null)}
+                          >
+                            Cancel
+                          </ActionButton>
+                        </div>
+                      ) : (
+                        <ActionButton
+                          variant="danger"
+                          icon={<Trash2 className="h-3.5 w-3.5" />}
+                          onClick={() => setConfirmDeleteRoleId(activeRole.id)}
+                        >
+                          Delete Role
+                        </ActionButton>
+                      )
                     )}
                     <ActionButton
                       variant="primary"
@@ -641,7 +1091,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                       label="Role Title"
                       compactLabel
                       disabled={activeRole.isSystemRole}
-                      value={activeRole.name}
+                      value={activeRole.name ?? ""}
                       onChange={(e) =>
                         handleUpdateRole({ ...activeRole, name: e.target.value })
                       }
@@ -649,7 +1099,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                     <TextInput
                       label="Description"
                       compactLabel
-                      value={activeRole.description}
+                      value={activeRole.description ?? ""}
                       onChange={(e) =>
                         handleUpdateRole({
                           ...activeRole,
@@ -672,7 +1122,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                         >
                           <CheckboxField
                             label={tabLabel}
-                            checked={perm.allowed}
+                            checked={Boolean(perm.allowed)}
                             onChange={(e) =>
                               handleUpdateRole(
                                 toggleRoleTabAllowed(
@@ -689,7 +1139,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                               <CheckboxField
                                 key={act}
                                 label={act.toUpperCase()}
-                                checked={perm.actions[act]}
+                                checked={Boolean(perm.actions[act])}
                                 onChange={(e) =>
                                   handleUpdateRole(
                                     toggleRoleAction(
@@ -720,7 +1170,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                   <SearchBar
                     value={userSearch}
                     onChange={setUserSearch}
-                    placeholder="Search user name, email, or phone..."
+                    placeholder="Search user name, username, email, or phone..."
                     className="w-full sm:w-72"
                   />
                 }
@@ -738,13 +1188,21 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
               <div className="space-y-3">
                 {filteredUsers.map((usr) => (
                   <SurfaceCard key={usr.id} subtle className="space-y-3">
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                       <TextInput
                         label="Full Name"
                         compactLabel
-                        value={usr.fullName}
+                        value={usr.fullName ?? ""}
                         onChange={(e) =>
                           handleUpdateUser({ ...usr, fullName: e.target.value })
+                        }
+                      />
+                      <TextInput
+                        label="Username"
+                        compactLabel
+                        value={usr.username ?? ""}
+                        onChange={(e) =>
+                          handleUpdateUser({ ...usr, username: e.target.value })
                         }
                       />
                       <TextInput
@@ -771,7 +1229,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                       <SelectInput
                         label="Role"
                         compactLabel
-                        value={usr.roleId}
+                        value={usr.roleId ?? ""}
                         onChange={(e) =>
                           handleUpdateUser({ ...usr, roleId: e.target.value })
                         }
@@ -780,7 +1238,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                       <SelectInput
                         label="Warehouse"
                         compactLabel
-                        value={usr.assignedWarehouseId}
+                        value={usr.assignedWarehouseId ?? "ALL_PAKISTAN"}
                         onChange={(e) =>
                           handleUpdateUser({
                             ...usr,
@@ -800,7 +1258,7 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                       <div className="flex items-center justify-between gap-2 pb-1">
                         <CheckboxField
                           label="Active"
-                          checked={usr.isActive}
+                          checked={Boolean(usr.isActive)}
                           onChange={(e) =>
                             handleUpdateUser({
                               ...usr,
@@ -828,60 +1286,95 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
 
           {/* 5. PRICE TIERS */}
           {activeSection === "pricing" && (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-              {settings.priceTiers.map((tier) => (
-                <SurfaceCard key={tier.key} subtle className="space-y-3">
-                  <div>
-                    <div className="text-sm font-bold">{tier.label}</div>
-                    <div
-                      style={{ color: "var(--sbt-text-muted)" }}
-                      className="text-xs"
-                    >
-                      {tier.description}
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                {settings.priceTiers.map((tier) => (
+                  <SurfaceCard key={tier.key} subtle className="space-y-3">
+                    <div>
+                      <div className="text-sm font-bold">{tier.label}</div>
+                      <div
+                        style={{ color: "var(--sbt-text-muted)" }}
+                        className="text-xs"
+                      >
+                        {tier.description}
+                      </div>
                     </div>
-                  </div>
-                  <TextInput
-                    label="Default Discount (%)"
-                    type="number"
-                    min={0}
-                    max={100}
-                    value={tier.defaultDiscountPercent}
-                    onChange={(e) =>
-                      handleTierChange(
-                        tier.key,
-                        "defaultDiscountPercent",
-                        Number(e.target.value)
-                      )
-                    }
-                  />
-                  <TextInput
-                    label="Default Credit Period (Days)"
-                    type="number"
-                    min={0}
-                    value={tier.creditDays}
-                    onChange={(e) =>
-                      handleTierChange(
-                        tier.key,
-                        "creditDays",
-                        Number(e.target.value)
-                      )
-                    }
-                  />
-                  <TextInput
-                    label="Credit Limit (PKR)"
-                    type="number"
-                    min={0}
-                    value={tier.maxCreditLimit}
-                    onChange={(e) =>
-                      handleTierChange(
-                        tier.key,
-                        "maxCreditLimit",
-                        Number(e.target.value)
-                      )
-                    }
-                  />
-                </SurfaceCard>
-              ))}
+                    <TextInput
+                      label="Default Discount (%)"
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={tier.defaultDiscountPercent ?? 0}
+                      onChange={(e) =>
+                        handleTierChange(
+                          tier.key,
+                          "defaultDiscountPercent",
+                          parseInputNumber(e.target.value, 0)
+                        )
+                      }
+                    />
+                    <TextInput
+                      label="Default Credit Period (Days)"
+                      type="number"
+                      min={0}
+                      value={tier.creditDays ?? 0}
+                      onChange={(e) =>
+                        handleTierChange(
+                          tier.key,
+                          "creditDays",
+                          parseInputNumber(e.target.value, 0)
+                        )
+                      }
+                    />
+                    <TextInput
+                      label={`Credit Limit (${settings.billing.currencyCode})`}
+                      type="number"
+                      min={0}
+                      value={tier.maxCreditLimit ?? 0}
+                      onChange={(e) =>
+                        handleTierChange(
+                          tier.key,
+                          "maxCreditLimit",
+                          parseInputNumber(e.target.value, 0)
+                        )
+                      }
+                    />
+                  </SurfaceCard>
+                ))}
+              </div>
+
+              <SurfaceCard
+                subtle
+                className="grid grid-cols-1 gap-4 sm:grid-cols-2 items-end"
+              >
+                <SelectInput
+                  label="Credit Limit Exceed Policy"
+                  value={extSettings.creditLimitBehavior ?? "warn"}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      creditLimitBehavior: e.target
+                        .value as CreditLimitBehavior,
+                    })
+                  }
+                  options={[
+                    { value: "warn", label: "Warn & Allow Override" },
+                    { value: "block", label: "Block Invoice Above Limit" },
+                  ]}
+                />
+                <TextInput
+                  label="Overdue Grace Period (Days)"
+                  type="number"
+                  min={0}
+                  value={extSettings.creditGraceDays ?? 7}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      creditGraceDays: parseInputNumber(e.target.value, 7),
+                    })
+                  }
+                />
+              </SurfaceCard>
             </div>
           )}
 
@@ -909,82 +1402,128 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
               />
 
               {filteredAgents.length === 0 ? (
-                <SurfaceCard subtle dashed className="text-center">
+                <SurfaceCard subtle dashed className="text-center py-6">
                   <span
                     style={{ color: "var(--sbt-text-muted)" }}
                     className="text-xs"
                   >
-                    —
+                    No salesmen or agencies added yet. Click &quot;Add Salesman /
+                    Agency&quot; to create one.
                   </span>
                 </SurfaceCard>
               ) : (
                 <div className="space-y-3">
                   {filteredAgents.map((agent) => (
-                    <SurfaceCard
-                      key={agent.id}
-                      subtle
-                      className="grid grid-cols-1 gap-3 sm:grid-cols-5 items-end"
-                    >
-                      <TextInput
-                        label="Name / Agency"
-                        compactLabel
-                        value={agent.name}
-                        onChange={(e) =>
-                          handleUpdateAgent({ ...agent, name: e.target.value })
-                        }
-                      />
-                      <SelectInput
-                        label="Type"
-                        compactLabel
-                        value={agent.role}
-                        onChange={(e) =>
-                          handleUpdateAgent({
-                            ...agent,
-                            role: e.target.value as SalesAgent["role"],
-                          })
-                        }
-                        options={[
-                          { value: "Field Salesman", label: "Field Salesman" },
-                          { value: "Sub-Agency", label: "Sub-Agency" },
-                          { value: "Distributor Rep", label: "Distributor Rep" },
-                        ]}
-                      />
-                      <SelectInput
-                        label="Warehouse"
-                        compactLabel
-                        value={agent.assignedWarehouseId}
-                        onChange={(e) =>
-                          handleUpdateAgent({
-                            ...agent,
-                            assignedWarehouseId: e.target.value,
-                          })
-                        }
-                        options={warehouseOptions}
-                      />
-                      <TextInput
-                        label="Commission (%)"
-                        compactLabel
-                        type="number"
-                        min={0}
-                        max={100}
-                        step="0.5"
-                        value={agent.commissionPercent}
-                        onChange={(e) =>
-                          handleUpdateAgent({
-                            ...agent,
-                            commissionPercent: Number(e.target.value),
-                          })
-                        }
-                      />
-                      <div className="flex justify-end pb-1">
-                        <ActionButton
-                          variant="danger"
-                          icon={<Trash2 className="h-3.5 w-3.5" />}
-                          onClick={() => handleRemoveAgent(agent.id)}
-                          className="px-2.5 py-1"
-                        >
-                          Remove
-                        </ActionButton>
+                    <SurfaceCard key={agent.id} subtle className="space-y-3">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                        <TextInput
+                          label="Name / Agency"
+                          compactLabel
+                          value={agent.name ?? ""}
+                          onChange={(e) =>
+                            handleUpdateAgent({
+                              ...agent,
+                              name: e.target.value,
+                            })
+                          }
+                        />
+                        <SelectInput
+                          label="Type"
+                          compactLabel
+                          value={agent.role ?? "Field Salesman"}
+                          onChange={(e) =>
+                            handleUpdateAgent({
+                              ...agent,
+                              role: e.target.value as SalesAgent["role"],
+                            })
+                          }
+                          options={[
+                            {
+                              value: "Field Salesman",
+                              label: "Field Salesman",
+                            },
+                            { value: "Sub-Agency", label: "Sub-Agency" },
+                            {
+                              value: "Distributor Rep",
+                              label: "Distributor Rep",
+                            },
+                          ]}
+                        />
+                        <SelectInput
+                          label="Warehouse"
+                          compactLabel
+                          value={agent.assignedWarehouseId ?? ""}
+                          onChange={(e) =>
+                            handleUpdateAgent({
+                              ...agent,
+                              assignedWarehouseId: e.target.value,
+                            })
+                          }
+                          options={warehouseOptions}
+                        />
+                        <TextInput
+                          label="Commission (%)"
+                          compactLabel
+                          type="number"
+                          min={0}
+                          max={100}
+                          step="0.5"
+                          value={agent.commissionPercent ?? 0}
+                          onChange={(e) =>
+                            handleUpdateAgent({
+                              ...agent,
+                              commissionPercent: parseInputNumber(
+                                e.target.value,
+                                0
+                              ),
+                            })
+                          }
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 items-end">
+                        <TextInput
+                          label="Phone"
+                          compactLabel
+                          value={agent.phone ?? ""}
+                          onChange={(e) =>
+                            handleUpdateAgent({
+                              ...agent,
+                              phone: e.target.value,
+                            })
+                          }
+                        />
+                        <TextInput
+                          label="Assigned Territories / Cities"
+                          compactLabel
+                          value={agent.assignedRegions ?? ""}
+                          onChange={(e) =>
+                            handleUpdateAgent({
+                              ...agent,
+                              assignedRegions: e.target.value,
+                            })
+                          }
+                        />
+                        <div className="flex items-center justify-between gap-2 pb-1">
+                          <CheckboxField
+                            label="Active"
+                            checked={Boolean(agent.isActive)}
+                            onChange={(e) =>
+                              handleUpdateAgent({
+                                ...agent,
+                                isActive: e.target.checked,
+                              })
+                            }
+                          />
+                          <ActionButton
+                            variant="danger"
+                            icon={<Trash2 className="h-3.5 w-3.5" />}
+                            onClick={() => handleRemoveAgent(agent.id)}
+                            className="px-2.5 py-1"
+                          >
+                            Remove
+                          </ActionButton>
+                        </div>
                       </div>
                     </SurfaceCard>
                   ))}
@@ -993,69 +1532,208 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
             </div>
           )}
 
-          {/* 7. TAX & INVOICE NUMBERING */}
+          {/* 7. TAX, INVOICE NUMBERING & PRINT */}
           {activeSection === "billing" && (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <TextInput
-                label="Default Sales Tax (%)"
-                type="number"
-                min={0}
-                max={100}
-                step="0.5"
-                value={settings.billing.defaultSalesTaxPercent}
-                onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
-                    billing: {
-                      ...settings.billing,
-                      defaultSalesTaxPercent: Number(e.target.value),
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <TextInput
+                  label="Currency Code"
+                  disabled
+                  value={settings.billing.currencyCode}
+                />
+                <TextInput
+                  label="Currency Symbol"
+                  disabled
+                  value={settings.billing.currencySymbol}
+                />
+                <TextInput
+                  label="Next Invoice Number"
+                  type="number"
+                  min={1}
+                  value={settings.billing.nextInvoiceSequence ?? 1001}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      billing: {
+                        ...settings.billing,
+                        nextInvoiceSequence: parseInputNumber(
+                          e.target.value,
+                          1001
+                        ),
+                      },
+                    })
+                  }
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <SelectInput
+                  label="Invoice Format Pattern"
+                  value={extSettings.invoiceNumberPattern ?? "{PREFIX}-{SEQ}"}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      invoiceNumberPattern: e.target
+                        .value as InvoiceNumberPattern,
+                    })
+                  }
+                  options={[
+                    { value: "{PREFIX}-{SEQ}", label: "Prefix + Sequence" },
+                    {
+                      value: "{PREFIX}-{YY}-{SEQ}",
+                      label: "Prefix + Year (YY) + Sequence",
                     },
-                  })
-                }
-              />
-              <TextInput
-                label="Next Invoice Number"
-                type="number"
-                min={1}
-                value={settings.billing.nextInvoiceSequence}
-                onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
-                    billing: {
-                      ...settings.billing,
-                      nextInvoiceSequence: Number(e.target.value),
+                    {
+                      value: "{PREFIX}-{YYYY}-{SEQ}",
+                      label: "Prefix + Year (YYYY) + Sequence",
                     },
-                  })
-                }
-              />
-              <TextInput
-                label="Withholding Tax Rate (%)"
-                type="number"
-                min={0}
-                max={100}
-                step="0.5"
-                value={settings.billing.defaultWithholdingPercent}
-                onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
-                    billing: {
-                      ...settings.billing,
-                      defaultWithholdingPercent: Number(e.target.value),
-                    },
-                  })
-                }
-              />
-              <div className="flex items-end pb-2">
+                  ]}
+                />
+                <TextInput
+                  label="Sequence Padding (Digits)"
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={extSettings.invoiceSequencePadLength ?? 4}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      invoiceSequencePadLength: parseInputNumber(
+                        e.target.value,
+                        4
+                      ),
+                    })
+                  }
+                />
+                <TextInput
+                  label="Default Print Copies"
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={extSettings.printCopiesCount ?? 1}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      printCopiesCount: parseInputNumber(e.target.value, 1),
+                    })
+                  }
+                />
+              </div>
+
+              <SurfaceCard
+                subtle
+                className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs"
+              >
+                <span style={{ color: "var(--sbt-text-muted)" }}>
+                  Sample Invoice Number Preview
+                </span>
+                <span className="font-semibold">{invoicePreview}</span>
+              </SurfaceCard>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <TextInput
+                  label="Default Sales Tax (%)"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="0.5"
+                  value={settings.billing.defaultSalesTaxPercent ?? 0}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      billing: {
+                        ...settings.billing,
+                        defaultSalesTaxPercent: parseInputNumber(
+                          e.target.value,
+                          0
+                        ),
+                      },
+                    })
+                  }
+                />
+                <TextInput
+                  label="Withholding Tax Rate (%)"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="0.5"
+                  value={settings.billing.defaultWithholdingPercent ?? 0}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      billing: {
+                        ...settings.billing,
+                        defaultWithholdingPercent: parseInputNumber(
+                          e.target.value,
+                          0
+                        ),
+                      },
+                    })
+                  }
+                />
+              </div>
+
+              <div className="space-y-2.5 pt-1">
+                <CheckboxField
+                  label="Show company header & tagline on printed invoices"
+                  checked={Boolean(extSettings.showCompanyHeaderOnPrint)}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      showCompanyHeaderOnPrint: e.target.checked,
+                    })
+                  }
+                />
+                <CheckboxField
+                  label="Show tax numbers (NTN / STRN) on printed invoices"
+                  checked={Boolean(extSettings.showTaxAndRegOnPrint)}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      showTaxAndRegOnPrint: e.target.checked,
+                    })
+                  }
+                />
                 <CheckboxField
                   label="Enable Withholding Tax by default on invoices"
-                  checked={settings.billing.applyWithholdingTax}
+                  checked={Boolean(settings.billing.applyWithholdingTax)}
                   onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
+                    markDirtyChange({
+                      ...extSettings,
                       billing: {
                         ...settings.billing,
                         applyWithholdingTax: e.target.checked,
                       },
+                    })
+                  }
+                />
+                <CheckboxField
+                  label="Allow manual discount adjustment on invoices"
+                  checked={Boolean(extSettings.allowInvoiceDiscountEdit)}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      allowInvoiceDiscountEdit: e.target.checked,
+                    })
+                  }
+                />
+                <CheckboxField
+                  label="Require customer selection for credit / khata invoices"
+                  checked={Boolean(extSettings.requireCustomerOnCreditInvoice)}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      requireCustomerOnCreditInvoice: e.target.checked,
+                    })
+                  }
+                />
+                <CheckboxField
+                  label="Lock already posted invoices from editing"
+                  checked={Boolean(extSettings.lockPostedInvoices)}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      lockPostedInvoices: e.target.checked,
                     })
                   }
                 />
@@ -1066,59 +1744,97 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           {/* 8. INVENTORY RULES */}
           {activeSection === "inventory-rules" && (
             <div className="space-y-4">
-              <TextInput
-                label="Low Stock Alert Threshold (Units)"
-                type="number"
-                min={0}
-                value={settings.inventoryRules.lowStockThreshold}
-                onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
-                    inventoryRules: {
-                      ...settings.inventoryRules,
-                      lowStockThreshold: Number(e.target.value),
-                    },
-                  })
-                }
-              />
-              <CheckboxField
-                label="Allow negative stock during invoice creation"
-                checked={settings.inventoryRules.allowNegativeStock}
-                onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
-                    inventoryRules: {
-                      ...settings.inventoryRules,
-                      allowNegativeStock: e.target.checked,
-                    },
-                  })
-                }
-              />
-              <CheckboxField
-                label="Require warehouse selection for stock movements"
-                checked={settings.inventoryRules.requireWarehouseOnStockMove}
-                onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
-                    inventoryRules: {
-                      ...settings.inventoryRules,
-                      requireWarehouseOnStockMove: e.target.checked,
-                    },
-                  })
-                }
-              />
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <TextInput
+                  label="Low Stock Alert Threshold (Units)"
+                  type="number"
+                  min={0}
+                  value={settings.inventoryRules.lowStockThreshold ?? 10}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      inventoryRules: {
+                        ...settings.inventoryRules,
+                        lowStockThreshold: parseInputNumber(
+                          e.target.value,
+                          10
+                        ),
+                      },
+                    })
+                  }
+                />
+                <TextInput
+                  label="Default Reorder Quantity (Units)"
+                  type="number"
+                  min={0}
+                  value={extSettings.defaultReorderQty ?? 25}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      defaultReorderQty: parseInputNumber(e.target.value, 25),
+                    })
+                  }
+                />
+              </div>
+
+              <div className="space-y-2.5">
+                <CheckboxField
+                  label="Allow negative stock during invoice creation"
+                  checked={Boolean(settings.inventoryRules.allowNegativeStock)}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      inventoryRules: {
+                        ...settings.inventoryRules,
+                        allowNegativeStock: e.target.checked,
+                      },
+                    })
+                  }
+                />
+                <CheckboxField
+                  label="Require warehouse selection for stock movements"
+                  checked={Boolean(
+                    settings.inventoryRules.requireWarehouseOnStockMove
+                  )}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      inventoryRules: {
+                        ...settings.inventoryRules,
+                        requireWarehouseOnStockMove: e.target.checked,
+                      },
+                    })
+                  }
+                />
+                <CheckboxField
+                  label="Highlight zero-stock items in low-stock alerts"
+                  checked={Boolean(extSettings.autoAlertOnZeroStock)}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      autoAlertOnZeroStock: e.target.checked,
+                    })
+                  }
+                />
+              </div>
             </div>
           )}
 
           {/* 9. PAYMENT MODES */}
           {activeSection === "payments" && (
             <div className="space-y-3">
+              <div
+                style={{ color: "var(--sbt-text-muted)" }}
+                className="text-xs"
+              >
+                Active modes: {activePaymentCount} of 5
+              </div>
               <CheckboxField
                 label="Cash"
-                checked={settings.paymentMethods.cash}
+                checked={Boolean(settings.paymentMethods.cash)}
                 onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
+                  markDirtyChange({
+                    ...extSettings,
                     paymentMethods: {
                       ...settings.paymentMethods,
                       cash: e.target.checked,
@@ -1128,10 +1844,10 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
               />
               <CheckboxField
                 label="Bank Transfer"
-                checked={settings.paymentMethods.bankTransfer}
+                checked={Boolean(settings.paymentMethods.bankTransfer)}
                 onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
+                  markDirtyChange({
+                    ...extSettings,
                     paymentMethods: {
                       ...settings.paymentMethods,
                       bankTransfer: e.target.checked,
@@ -1141,10 +1857,10 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
               />
               <CheckboxField
                 label="Cheque"
-                checked={settings.paymentMethods.cheque}
+                checked={Boolean(settings.paymentMethods.cheque)}
                 onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
+                  markDirtyChange({
+                    ...extSettings,
                     paymentMethods: {
                       ...settings.paymentMethods,
                       cheque: e.target.checked,
@@ -1154,10 +1870,10 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
               />
               <CheckboxField
                 label="Mobile Wallet (JazzCash / Easypaisa / Raast)"
-                checked={settings.paymentMethods.mobileWallet}
+                checked={Boolean(settings.paymentMethods.mobileWallet)}
                 onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
+                  markDirtyChange({
+                    ...extSettings,
                     paymentMethods: {
                       ...settings.paymentMethods,
                       mobileWallet: e.target.checked,
@@ -1167,10 +1883,10 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
               />
               <CheckboxField
                 label="Credit / Khata Account"
-                checked={settings.paymentMethods.creditAccount}
+                checked={Boolean(settings.paymentMethods.creditAccount)}
                 onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
+                  markDirtyChange({
+                    ...extSettings,
                     paymentMethods: {
                       ...settings.paymentMethods,
                       creditAccount: e.target.checked,
@@ -1184,16 +1900,16 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
           {/* 10. SESSION & BACKUP */}
           {activeSection === "security-backup" && (
             <div className="space-y-5">
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 items-end">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 items-end">
                 <SelectInput
                   label="Active User"
-                  value={settings.security.activeUserId}
+                  value={settings.security.activeUserId ?? ""}
                   onChange={(e) => {
                     const picked = settings.users.find(
                       (u) => u.id === e.target.value
                     );
-                    onChangeSettings({
-                      ...settings,
+                    markDirtyChange({
+                      ...extSettings,
                       security: {
                         ...settings.security,
                         activeUserId: e.target.value,
@@ -1213,26 +1929,69 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                   label="Idle Auto-Lock (Minutes)"
                   type="number"
                   min={0}
-                  value={settings.security.autoLockMinutes}
+                  value={settings.security.autoLockMinutes ?? 30}
                   onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
+                    markDirtyChange({
+                      ...extSettings,
                       security: {
                         ...settings.security,
-                        autoLockMinutes: Number(e.target.value),
+                        autoLockMinutes: parseInputNumber(e.target.value, 30),
                       },
+                    })
+                  }
+                />
+                <TextInput
+                  label={`Expense Approval Limit (${settings.billing.currencyCode})`}
+                  type="number"
+                  min={0}
+                  value={extSettings.maxExpenseWithoutApprovalPkr ?? 50000}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      maxExpenseWithoutApprovalPkr: parseInputNumber(
+                        e.target.value,
+                        50000
+                      ),
                     })
                   }
                 />
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 items-end">
+                <SelectInput
+                  label="Fiscal Year Start Month"
+                  value={String(extSettings.fiscalYearStartMonth ?? 7)}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      fiscalYearStartMonth: parseInputNumber(
+                        e.target.value,
+                        7
+                      ),
+                    })
+                  }
+                  options={MONTH_OPTIONS}
+                />
+                <TextInput
+                  label="Lock Entries Before Date (YYYY-MM-DD)"
+                  placeholder="2026-07-01"
+                  value={extSettings.lockEntriesBeforeDate ?? ""}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      lockEntriesBeforeDate: e.target.value,
+                    })
+                  }
+                />
+              </div>
+
+              <div className="space-y-2.5">
                 <CheckboxField
                   label="Confirm before logout"
-                  checked={settings.security.requireConfirmOnLogout}
+                  checked={Boolean(settings.security.requireConfirmOnLogout)}
                   onChange={(e) =>
-                    onChangeSettings({
-                      ...settings,
+                    markDirtyChange({
+                      ...extSettings,
                       security: {
                         ...settings.security,
                         requireConfirmOnLogout: e.target.checked,
@@ -1240,46 +1999,89 @@ export const SettingsUi: React.FC<SettingsUiProps> = ({
                     })
                   }
                 />
+                <CheckboxField
+                  label="Require note / reason when recording expenses"
+                  checked={Boolean(extSettings.requireExpenseNote)}
+                  onChange={(e) =>
+                    markDirtyChange({
+                      ...extSettings,
+                      requireExpenseNote: e.target.checked,
+                    })
+                  }
+                />
+              </div>
+
+              <div className="flex justify-end">
                 <ActionButton
                   variant="secondary"
                   icon={<LogOut className="h-3.5 w-3.5" />}
-                  onClick={onLogout}
+                  onClick={handleRequestLogout}
                 >
                   Logout Now
                 </ActionButton>
               </div>
 
               <SurfaceCard subtle className="space-y-3">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleFileImport}
+                  className="hidden"
+                />
                 <ToolbarRow
                   left={
-                    <ActionButton
-                      variant="secondary"
-                      onClick={handleExportBackup}
-                    >
-                      Export JSON
-                    </ActionButton>
+                    <div className="flex items-center gap-2">
+                      <ActionButton
+                        variant="secondary"
+                        icon={<Download className="h-3.5 w-3.5" />}
+                        onClick={handleExportBackup}
+                      >
+                        Export JSON
+                      </ActionButton>
+                      <ActionButton
+                        variant="secondary"
+                        icon={<Upload className="h-3.5 w-3.5" />}
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        Load File
+                      </ActionButton>
+                    </div>
                   }
                   right={
                     <div className="flex items-center gap-2">
                       <ActionButton
                         variant="primary"
+                        disabled={isSaving}
                         onClick={handleImportBackup}
                       >
                         Import JSON
                       </ActionButton>
                       <ActionButton
                         variant="danger"
-                        onClick={handleResetDefaults}
+                        disabled={isSaving}
+                        icon={<RotateCcw className="h-3.5 w-3.5" />}
+                        onClick={() => setConfirmResetOpen(true)}
                       >
                         Reset Defaults
                       </ActionButton>
                     </div>
                   }
                 />
+                <div
+                  style={{ color: "var(--sbt-text-muted)" }}
+                  className="text-[11px]"
+                >
+                  Last Backup:{" "}
+                  {extSettings.lastBackupAtIso
+                    ? new Date(extSettings.lastBackupAtIso).toLocaleString()
+                    : "Not recorded yet"}{" "}
+                  • Schema v{extSettings.schemaVersion ?? 2}
+                </div>
                 <TextAreaInput
                   rows={4}
                   placeholder="JSON backup..."
-                  value={backupText}
+                  value={backupText ?? ""}
                   onChange={(e) => setBackupText(e.target.value)}
                 />
               </SurfaceCard>

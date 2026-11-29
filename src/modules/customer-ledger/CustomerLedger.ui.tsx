@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { ActionButton } from "@/components/ui";
 import { isPaidServiceLocked } from "@/modules/auth/Auth.logic";
+import { isDateLockedByFiscalCutoff } from "@/modules/settings/Settings.logic";
 import { ErpSettingsState, PaymentModeKey } from "@/types/erp.types";
 import {
   addLedgerEntryToCustomer,
@@ -41,6 +42,7 @@ import {
   formatLedgerMoney,
   formatLedgerShortDate,
   getCustomerBalance,
+  getEnabledPaymentModes,
   getTodayDateInputValue,
   loadPersistedCustomerLedger,
   paginateList,
@@ -53,6 +55,7 @@ import {
   StatementSortOrder,
   StatementTypeFilter,
   sumStatementRows,
+  toDateInputValue,
   toEntryIsoDate,
   updateCustomerAccountById,
 } from "./CustomerLedger.logic";
@@ -89,9 +92,15 @@ export const CustomerLedgerUi: React.FC<CustomerLedgerUiProps> = ({
     [settings.warehouses]
   );
 
+  const enabledPaymentModes = useMemo(
+    () => getEnabledPaymentModes(settings),
+    [settings]
+  );
+
   const defaultWhId = resolveDefaultWarehouseId(
     settings.warehouses,
-    selectedWarehouseId
+    selectedWarehouseId,
+    settings
   );
 
   const [search, setSearch] = useState("");
@@ -117,8 +126,9 @@ export const CustomerLedgerUi: React.FC<CustomerLedgerUiProps> = ({
   const [entryType, setEntryType] = useState<"debit" | "credit">("credit");
   const [entryDate, setEntryDate] = useState(() => getTodayDateInputValue());
   const [entryAmount, setEntryAmount] = useState("");
-  const [entryPaymentMode, setEntryPaymentMode] =
-    useState<PaymentModeKey>("cash");
+  const [entryPaymentMode, setEntryPaymentMode] = useState<PaymentModeKey>(
+    () => enabledPaymentModes[0]?.key || "cash"
+  );
   const [entryReference, setEntryReference] = useState("");
   const [entryNote, setEntryNote] = useState("");
   const [confirmOverCredit, setConfirmOverCredit] = useState(false);
@@ -146,12 +156,28 @@ export const CustomerLedgerUi: React.FC<CustomerLedgerUiProps> = ({
   const amountInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    if (!enabledPaymentModes.some((m) => m.key === entryPaymentMode)) {
+      setEntryPaymentMode(enabledPaymentModes[0]?.key || "cash");
+    }
+  }, [enabledPaymentModes, entryPaymentMode]);
+
+  useEffect(() => {
     if (!editingCustomerId) setCustWhId(defaultWhId);
   }, [defaultWhId, editingCustomerId]);
 
   useEffect(() => {
     setCustomerPage(1);
   }, [search, onlyPending, selectedWarehouseId]);
+
+  useEffect(() => {
+    if (accounts.length === 0) {
+      if (selectedCustomerId) setSelectedCustomerId("");
+      return;
+    }
+    if (!accounts.some((a) => a.id === selectedCustomerId)) {
+      setSelectedCustomerId(accounts[0].id);
+    }
+  }, [accounts, selectedCustomerId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -444,6 +470,7 @@ export const CustomerLedgerUi: React.FC<CustomerLedgerUiProps> = ({
         reference: entryReference,
         note: entryNote,
         dateIso: toEntryIsoDate(entryDate),
+        settings,
       });
 
       if (!res.ok || !res.nextAccounts) {
@@ -476,6 +503,21 @@ export const CustomerLedgerUi: React.FC<CustomerLedgerUiProps> = ({
   const handleDeleteEntry = (entryId: string) => {
     if (blockIfLocked("remove ledger entries")) return;
     if (!activeAccount) return;
+
+    const targetEntry = (activeAccount.entries || []).find(
+      (e) => e.id === entryId
+    );
+    if (
+      targetEntry &&
+      isDateLockedByFiscalCutoff(settings, toDateInputValue(targetEntry.dateIso))
+    ) {
+      setFeedback({
+        type: "error",
+        message:
+          "Cannot delete entry dated before the fiscal cutoff lock date.",
+      });
+      return;
+    }
 
     commitAccounts(
       deleteLedgerEntryFromCustomer(accounts, activeAccount.id, entryId)
@@ -796,7 +838,7 @@ export const CustomerLedgerUi: React.FC<CustomerLedgerUiProps> = ({
                     </option>
                   ))
                 ) : (
-                  <option value="wh-w01">Main Warehouse</option>
+                  <option value="wh-lhr-1">Lahore Central Hub</option>
                 )}
               </select>
               <ChevronDown className="h-3.5 w-3.5 text-slate-400 pointer-events-none right-2 top-1/2 -translate-y-1/2 absolute" />
@@ -1231,11 +1273,11 @@ export const CustomerLedgerUi: React.FC<CustomerLedgerUiProps> = ({
                       style={controlBaseStyle}
                       className={selectClass}
                     >
-                      <option value="cash">Cash</option>
-                      <option value="bankTransfer">Bank</option>
-                      <option value="cheque">Cheque</option>
-                      <option value="mobileWallet">Wallet</option>
-                      <option value="creditAccount">Khata</option>
+                      {enabledPaymentModes.map((mode) => (
+                        <option key={mode.key} value={mode.key}>
+                          {mode.label}
+                        </option>
+                      ))}
                     </select>
                     <ChevronDown className="h-3.5 w-3.5 text-slate-400 pointer-events-none right-2 top-1/2 -translate-y-1/2 absolute" />
                   </div>

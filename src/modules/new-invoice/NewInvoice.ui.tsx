@@ -944,7 +944,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     (line: InvoiceLineItem) => {
       if (locked) return;
       const matchedCatalogItem = catalogById.get(line.itemId) || null;
-      const itemOptions = buildItemInventoryPackProfile(matchedCatalogItem).options;
+      const itemOptions =
+        buildItemInventoryPackProfile(matchedCatalogItem).options;
       const normalizedMode = normalizePackUnitMode(line.sellingMode, "pcs");
       const validMode =
         itemOptions.find((opt) => opt.mode === normalizedMode)?.mode ||
@@ -1461,7 +1462,8 @@ export const NewInvoiceUi: React.FC<NewInvoiceUiProps> = ({
     itemPackProfile,
   ]);
 
-  const hasCreditDueChip = paymentMode === "creditAccount" && totals.balanceDue > 0;
+  const hasCreditDueChip =
+    paymentMode === "creditAccount" && totals.balanceDue > 0;
   const hasTaxChip = totalTaxAmount > 0;
   const summaryChipCount =
     5 + (hasCreditDueChip ? 1 : 0) + (hasTaxChip ? 1 : 0);

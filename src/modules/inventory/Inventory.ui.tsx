@@ -75,6 +75,8 @@ import {
   type InventoryStockFilterMode,
   loadInitialAuditLogs,
   MASTER_UNIT_OPTIONS,
+  resolveDefaultWarehouseIdFromSettings,
+  returnOrderStockFromInvoice,
   type ReturnedOrderLineInput,
   sanitizeNonNegativeInput,
   saveAuditLogsToStorage,
@@ -130,6 +132,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
   selectedWarehouseId = "ALL",
   onItemsChange,
   onAuditLogsChange,
+  onReturnOrderAndDeleteInvoice,
 }) => {
   const [localItems, setLocalItems] = useState<InventoryItemRecord[]>(() =>
     externalItems && externalItems.length > 0
@@ -192,10 +195,10 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
     [warehouseOptions]
   );
 
-  const defaultWhId =
-    selectedWarehouseId && selectedWarehouseId !== "ALL"
-      ? selectedWarehouseId
-      : warehouseOptions[0]?.value || "wh-main";
+  const defaultWhId = useMemo(
+    () => resolveDefaultWarehouseIdFromSettings(settings, selectedWarehouseId),
+    [settings, selectedWarehouseId]
+  );
 
   const commitItems = useCallback(
     (next: InventoryItemRecord[]) => {
@@ -290,13 +293,69 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
         );
         if (alt) setTransferToWhId(alt.value);
       }
-    } else if (
-      warehouseOptions.length > 0 &&
-      !warehouseOptions.some((w) => w.value === adjustWhId)
-    ) {
-      setAdjustWhId(warehouseOptions[0].value);
+    } else {
+      if (!warehouseOptions.some((w) => w.value === adjustWhId)) {
+        setAdjustWhId(defaultWhId);
+      }
+      if (!warehouseOptions.some((w) => w.value === transferFromWhId)) {
+        setTransferFromWhId(defaultWhId);
+      }
     }
-  }, [selectedWarehouseId, warehouseOptions, adjustWhId, transferToWhId]);
+  }, [
+    selectedWarehouseId,
+    warehouseOptions,
+    adjustWhId,
+    transferFromWhId,
+    transferToWhId,
+    defaultWhId,
+  ]);
+
+  useEffect(() => {
+    if (!onReturnOrderAndDeleteInvoice) return;
+    const handleReturnedInvoiceEvent = (event: Event) => {
+      const customEvent = event as CustomEvent<ReturnedInvoiceOrderEventPayload>;
+      const detail = customEvent.detail;
+      if (!detail || !Array.isArray(detail.items) || detail.items.length === 0) {
+        return;
+      }
+      const restored = returnOrderStockFromInvoice(
+        settings,
+        items,
+        {
+          invoiceNumber: detail.invoice?.invoiceNumber,
+          warehouseId: detail.warehouseId,
+          items: detail.items,
+        },
+        defaultWhId
+      );
+      if (restored.ok && restored.nextItems) {
+        commitItems(restored.nextItems);
+        appendAuditLogs(restored.auditEntries);
+        onReturnOrderAndDeleteInvoice(detail);
+        setFeedback({
+          type: "success",
+          message: `Restored ${formatCleanNumber(restored.addedPieces ?? 0)} pcs from returned invoice.`,
+        });
+      }
+    };
+
+    window.addEventListener(
+      "sbt:return-invoice-stock",
+      handleReturnedInvoiceEvent
+    );
+    return () =>
+      window.removeEventListener(
+        "sbt:return-invoice-stock",
+        handleReturnedInvoiceEvent
+      );
+  }, [
+    onReturnOrderAndDeleteInvoice,
+    settings,
+    items,
+    defaultWhId,
+    commitItems,
+    appendAuditLogs,
+  ]);
 
   useEffect(() => {
     if (!adjustDropdownOpen) {
@@ -1701,7 +1760,7 @@ export const InventoryUi: React.FC<InventoryUiProps> = ({
                 style={{ color: "var(--sbt-text-muted)" }}
                 className="text-[11px] font-normal"
               >
-                ({formatCleanNumber(Math.round(doiMetrics.dailyBurnRate * 10) / 10)} pcs/d)
+                ({formatCleanNumber(Math.round(doiMetrics.dailyBurnRate * 10) / 10)} pcs/d · {doiMetrics.spanDays}d)
               </span>
             )}
           </div>

@@ -48,7 +48,9 @@ import {
   paginateSupplierList,
   persistSupplierLedger,
   previewSupplierVoucherOutcome,
+  resolveDefaultPaymentMode,
   resolveDefaultWarehouseId,
+  resolveSupplierPaymentModes,
   roundLedgerAmount,
   safeFiniteNumber,
   SUPPLIER_PAGE_SIZE,
@@ -81,23 +83,33 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
     () =>
       externalAccounts !== undefined
         ? externalAccounts
-        : loadPersistedSupplierLedger()
+        : loadPersistedSupplierLedger(settings)
   );
 
   const accounts = externalAccounts !== undefined ? externalAccounts : localAccounts;
   const locked = isPaidServiceLocked(settings);
-  const currencySymbol = settings.billing?.currencySymbol?.trim() || "Rs.";
+  const currencySymbol = settings?.billing?.currencySymbol?.trim() || "Rs.";
+
+  const paymentModeOptions = useMemo(
+    () => resolveSupplierPaymentModes(settings),
+    [settings]
+  );
+
+  const defaultPaymentMode = useMemo(
+    () => resolveDefaultPaymentMode(settings),
+    [settings]
+  );
 
   const activeWarehouses = useMemo(
     () =>
-      (Array.isArray(settings.warehouses) ? settings.warehouses : []).filter(
+      (Array.isArray(settings?.warehouses) ? settings.warehouses : []).filter(
         (w) => w && w.isActive !== false
       ),
-    [settings.warehouses]
+    [settings?.warehouses]
   );
 
   const defaultWhId = resolveDefaultWarehouseId(
-    settings.warehouses,
+    settings?.warehouses,
     selectedWarehouseId
   );
 
@@ -126,7 +138,7 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
   const [entryDate, setEntryDate] = useState(() => getTodayDateInputValue());
   const [entryAmount, setEntryAmount] = useState("");
   const [entryPaymentMode, setEntryPaymentMode] =
-    useState<PaymentModeKey>("cash");
+    useState<PaymentModeKey>(defaultPaymentMode);
   const [entryReference, setEntryReference] = useState("");
   const [entryNote, setEntryNote] = useState("");
   const [confirmOverPayment, setConfirmOverPayment] = useState(false);
@@ -139,7 +151,8 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
   );
   const [editEntryDate, setEditEntryDate] = useState("");
   const [editEntryAmount, setEditEntryAmount] = useState("");
-  const [editEntryMode, setEditEntryMode] = useState<PaymentModeKey>("cash");
+  const [editEntryMode, setEditEntryMode] =
+    useState<PaymentModeKey>(defaultPaymentMode);
   const [editEntryRef, setEditEntryRef] = useState("");
   const [editEntryNote, setEditEntryNote] = useState("");
 
@@ -167,6 +180,16 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
   useEffect(() => {
     if (!editingSupplierId) setSuppWhId(defaultWhId);
   }, [defaultWhId, editingSupplierId]);
+
+  useEffect(() => {
+    const allowedKeys = new Set(paymentModeOptions.map((m) => m.key));
+    if (!allowedKeys.has(entryPaymentMode)) {
+      setEntryPaymentMode(defaultPaymentMode);
+    }
+    if (!allowedKeys.has(editEntryMode)) {
+      setEditEntryMode(defaultPaymentMode);
+    }
+  }, [paymentModeOptions, defaultPaymentMode, entryPaymentMode, editEntryMode]);
 
   useEffect(() => {
     setSupplierPage(1);
@@ -202,7 +225,7 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
 
   const commitAccounts = (next: SupplierLedgerAccount[]) => {
     if (externalAccounts === undefined) setLocalAccounts(next);
-    persistSupplierLedger(next);
+    persistSupplierLedger(next, settings);
     onAccountsChange?.(next);
   };
 
@@ -212,7 +235,7 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
       "Paid service is locked. Renew subscription to " + actionLabel + ".";
     setFeedback({
       type: "error",
-      message: settings.paidService?.expiredBlockMessage || fallbackMsg,
+      message: settings?.paidService?.expiredBlockMessage || fallbackMsg,
     });
     return true;
   };
@@ -543,15 +566,19 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
     setIsRecording(true);
     try {
       const targetId = activeAccount?.id || selectedSupplierId;
-      const res = addLedgerEntryToSupplier(accounts, {
-        supplierId: targetId,
-        type: entryType,
-        amount: voucherPreview.parsedAmount,
-        paymentMode: entryPaymentMode,
-        reference: entryReference,
-        note: entryNote,
-        dateIso: toEntryIsoDate(entryDate),
-      });
+      const res = addLedgerEntryToSupplier(
+        accounts,
+        {
+          supplierId: targetId,
+          type: entryType,
+          amount: voucherPreview.parsedAmount,
+          paymentMode: entryPaymentMode,
+          reference: entryReference,
+          note: entryNote,
+          dateIso: toEntryIsoDate(entryDate),
+        },
+        settings
+      );
 
       if (!res.ok || !res.nextAccounts) {
         setFeedback({
@@ -596,7 +623,7 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
     setEditEntryType(entry.type);
     setEditEntryDate(toDateInputValue(entry.dateIso));
     setEditEntryAmount(String(roundLedgerAmount(entry.amount)));
-    setEditEntryMode(entry.paymentMode || "cash");
+    setEditEntryMode(entry.paymentMode || defaultPaymentMode);
     setEditEntryRef(entry.reference || "");
     setEditEntryNote(entry.note || "");
   };
@@ -614,15 +641,20 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
       return;
     }
 
-    const res = updateLedgerEntryInSupplier(accounts, activeAccount.id, {
-      entryId: editingEntryId,
-      type: editEntryType,
-      amount: editedAmt,
-      paymentMode: editEntryMode,
-      reference: editEntryRef,
-      note: editEntryNote,
-      dateIso: toEntryIsoDate(editEntryDate),
-    });
+    const res = updateLedgerEntryInSupplier(
+      accounts,
+      activeAccount.id,
+      {
+        entryId: editingEntryId,
+        type: editEntryType,
+        amount: editedAmt,
+        paymentMode: editEntryMode,
+        reference: editEntryRef,
+        note: editEntryNote,
+        dateIso: toEntryIsoDate(editEntryDate),
+      },
+      settings
+    );
 
     if (!res.ok || !res.nextAccounts) {
       setFeedback({
@@ -744,7 +776,7 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
         >
           <Lock className="h-3.5 w-3.5 shrink-0" />
           <span>
-            {settings.paidService?.expiredBlockMessage ||
+            {settings?.paidService?.expiredBlockMessage ||
               "Subscription expired. Supplier ledger actions are locked until renewal."}
           </span>
         </div>
@@ -1081,7 +1113,9 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
                       borderRadius: "var(--sbt-input-radius)",
                     }}
                     className={`h-6 px-2.5 text-[10px] font-bold uppercase tracking-wider cursor-pointer disabled:opacity-50 ${
-                      active ? "text-cyan-200" : "text-slate-400 hover:text-slate-200"
+                      active
+                        ? "text-cyan-200"
+                        : "text-slate-400 hover:text-slate-200"
                     }`}
                   >
                     {chip.label}
@@ -1431,11 +1465,11 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
                       style={controlBaseStyle}
                       className={selectClass}
                     >
-                      <option value="cash">Cash</option>
-                      <option value="bankTransfer">Bank</option>
-                      <option value="cheque">Cheque</option>
-                      <option value="mobileWallet">Wallet</option>
-                      <option value="creditAccount">Khata</option>
+                      {paymentModeOptions.map((opt) => (
+                        <option key={opt.key} value={opt.key}>
+                          {opt.label}
+                        </option>
+                      ))}
                     </select>
                     <ChevronDown className="h-3.5 w-3.5 text-slate-400 pointer-events-none right-2 top-1/2 -translate-y-1/2 absolute" />
                   </div>
@@ -1739,7 +1773,7 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
                     ) : (
                       paginatedStatement.rows.map((entry) => {
                         const isEditingRow = editingEntryId === entry.id;
-                        const modeLabel = entry.paymentMode || "cash";
+                        const modeLabel = entry.paymentMode || defaultPaymentMode;
                         const refText = entry.reference
                           ? ` · ${entry.reference}`
                           : "";
@@ -1794,11 +1828,11 @@ export const SupplierLedgerUi: React.FC<SupplierLedgerUiProps> = ({
                                     style={controlBaseStyle}
                                     className="h-7 px-1.5 text-[11px] outline-none"
                                   >
-                                    <option value="cash">Cash</option>
-                                    <option value="bankTransfer">Bank</option>
-                                    <option value="cheque">Cheque</option>
-                                    <option value="mobileWallet">Wallet</option>
-                                    <option value="creditAccount">Khata</option>
+                                    {paymentModeOptions.map((opt) => (
+                                      <option key={opt.key} value={opt.key}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
                                   </select>
                                   <input
                                     type="text"

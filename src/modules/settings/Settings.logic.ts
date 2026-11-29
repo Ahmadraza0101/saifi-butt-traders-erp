@@ -25,7 +25,48 @@ export type SettingsSectionId =
   | "paid-service"
   | "security-backup";
 
+export type InvoiceNumberPattern =
+  | "{PREFIX}-{SEQ}"
+  | "{PREFIX}-{YY}-{SEQ}"
+  | "{PREFIX}-{YYYY}-{SEQ}";
+
+export type CreditLimitBehavior = "warn" | "block";
+
+export interface ExtendedSettingsState extends ErpSettingsState {
+  schemaVersion?: number;
+  defaultWarehouseId?: string;
+  fiscalYearStartMonth?: number;
+  lockEntriesBeforeDate?: string;
+  allowInvoiceDiscountEdit?: boolean;
+  requireCustomerOnCreditInvoice?: boolean;
+  lockPostedInvoices?: boolean;
+  invoiceNumberPattern?: InvoiceNumberPattern;
+  invoiceSequencePadLength?: number;
+  printCopiesCount?: number;
+  showTaxAndRegOnPrint?: boolean;
+  showCompanyHeaderOnPrint?: boolean;
+  creditLimitBehavior?: CreditLimitBehavior;
+  creditGraceDays?: number;
+  defaultReorderQty?: number;
+  autoAlertOnZeroStock?: boolean;
+  requireExpenseNote?: boolean;
+  maxExpenseWithoutApprovalPkr?: number;
+  lastBackupAtIso?: string;
+}
+
+export interface ValidationIssue {
+  message: string;
+  section: Exclude<SettingsSectionId, "paid-service">;
+}
+
+export interface SettingsBackupEnvelope {
+  schemaVersion: number;
+  exportedAtIso: string;
+  settings: ExtendedSettingsState;
+}
+
 export const SETTINGS_STORAGE_KEY = "sbt_erp_settings_v1";
+export const SETTINGS_SCHEMA_VERSION = 2;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 const ALL_TAB_IDS: TabId[] = [
@@ -40,10 +81,109 @@ const ALL_TAB_IDS: TabId[] = [
   "settings",
 ];
 
+function createSafeId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}-${Date.now().toString(36)}-${rand}`;
+}
+
+export function toSafeNumber(value: unknown, fallback = 0): number {
+  if (typeof value === "number") return Number.isFinite(value) ? value : fallback;
+  if (typeof value === "string") {
+    const cleaned = value.replace(/,/g, "").trim();
+    if (!cleaned) return fallback;
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? num : fallback;
+  }
+  return fallback;
+}
+
+export function parseInputNumber(rawValue: string, fallback = 0): number {
+  const trimmed = rawValue.trim();
+  if (trimmed === "" || trimmed === "-" || trimmed === "." || trimmed === "-.") {
+    return fallback;
+  }
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+export function clampNumber(
+  value: number,
+  min: number,
+  max = Number.POSITIVE_INFINITY
+): number {
+  const safe = Number.isFinite(value) ? value : min;
+  return Math.min(max, Math.max(min, safe));
+}
+
+export function formatInvoiceNumberPreview(
+  prefix: string,
+  sequence: number,
+  pattern: InvoiceNumberPattern = "{PREFIX}-{SEQ}",
+  padLength = 4,
+  date = new Date()
+): string {
+  const cleanPrefix = (prefix || "SBT").trim().toUpperCase() || "SBT";
+  const safeSeq = Math.max(1, Math.round(toSafeNumber(sequence, 1001)));
+  const safePad = clampNumber(
+    Math.round(toSafeNumber(padLength, 4)),
+    1,
+    8
+  );
+  const seqStr = String(safeSeq).padStart(safePad, "0");
+  const safeDate = Number.isNaN(date.getTime()) ? new Date() : date;
+  const yearFull = String(safeDate.getFullYear());
+  const yearShort = yearFull.slice(-2);
+
+  return pattern
+    .replace("{PREFIX}", cleanPrefix)
+    .replace("{YYYY}", yearFull)
+    .replace("{YY}", yearShort)
+    .replace("{SEQ}", seqStr);
+}
+
+export function getEffectiveDefaultWarehouseId(
+  settings: ErpSettingsState
+): string {
+  const ext = settings as ExtendedSettingsState;
+  const warehouses = Array.isArray(settings?.warehouses)
+    ? settings.warehouses
+    : [];
+  const activeWarehouses = warehouses.filter((w) => w && w.isActive !== false);
+  if (
+    ext.defaultWarehouseId &&
+    activeWarehouses.some((w) => w.id === ext.defaultWarehouseId)
+  ) {
+    return ext.defaultWarehouseId;
+  }
+  return activeWarehouses[0]?.id ?? warehouses[0]?.id ?? "wh-lhr-1";
+}
+
+export function getEffectiveLowStockThreshold(settings: ErpSettingsState): number {
+  return Math.max(0, toSafeNumber(settings.inventoryRules.lowStockThreshold, 10));
+}
+
+export function getEffectiveReorderQty(settings: ErpSettingsState): number {
+  const ext = settings as ExtendedSettingsState;
+  return Math.max(0, toSafeNumber(ext.defaultReorderQty, 25));
+}
+
+export function isDateLockedByFiscalCutoff(
+  settings: ErpSettingsState,
+  isoOrDateString: string
+): boolean {
+  const ext = settings as ExtendedSettingsState;
+  const cutoff = (ext.lockEntriesBeforeDate || "").trim();
+  if (!cutoff || !isoOrDateString) return false;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cutoff)) return false;
+  const entryDate = isoOrDateString.trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(entryDate)) return false;
+  return entryDate < cutoff;
+}
+
 export function addDaysToIso(startIso: string, days: number): string {
   const baseMs = Date.parse(startIso);
   const safeBase = Number.isNaN(baseMs) ? Date.now() : baseMs;
-  const safeDays = Math.max(1, Number(days) || 30);
+  const safeDays = Math.max(1, Math.round(toSafeNumber(days, 30)));
   return new Date(safeBase + safeDays * MS_PER_DAY).toISOString();
 }
 
@@ -54,15 +194,16 @@ export function getRemainingDays(expiryIso: string): number {
 }
 
 export function isLicenseExpired(client: PaidClientLicense): boolean {
-  if (client.status === "suspended") return true;
-  if (client.status === "expired") return true;
+  if (client.status === "suspended" || client.status === "expired") {
+    return true;
+  }
   return getRemainingDays(client.expiryDateIso) <= 0;
 }
 
 export function syncClientStatuses(
   clients: PaidClientLicense[]
 ): PaidClientLicense[] {
-  return clients.map((c) => {
+  return (Array.isArray(clients) ? clients : []).map((c) => {
     if (c.status === "suspended") return c;
     const expired = getRemainingDays(c.expiryDateIso) <= 0;
     return {
@@ -74,9 +215,9 @@ export function syncClientStatuses(
 
 export function createPaidClient(defaultDays = 30): PaidClientLicense {
   const nowIso = new Date().toISOString();
-  const days = Math.max(1, defaultDays || 30);
+  const days = Math.max(1, Math.round(toSafeNumber(defaultDays, 30)));
   return {
-    id: `cli-${Date.now()}`,
+    id: createSafeId("cli"),
     clientName: "",
     clientEmail: "",
     businessName: "",
@@ -106,7 +247,7 @@ export function renewPaidClientForDays(
   extraDays = 30,
   paymentNote = "Renewed"
 ): PaidClientLicense {
-  const days = Math.max(1, extraDays || 30);
+  const days = Math.max(1, Math.round(toSafeNumber(extraDays, 30)));
   const currentExpMs = Date.parse(client.expiryDateIso);
   const baseMs =
     !Number.isNaN(currentExpMs) && currentExpMs > Date.now()
@@ -119,7 +260,7 @@ export function renewPaidClientForDays(
     startDateIso: new Date().toISOString(),
     expiryDateIso: addDaysToIso(baseIso, days),
     status: "active",
-    lastPaymentNote: paymentNote,
+    lastPaymentNote: paymentNote.trim() || "Renewed",
   };
 }
 
@@ -200,7 +341,11 @@ export function buildPermissionsForRole(
 
 const initialStartIso = new Date().toISOString();
 
-export const DEFAULT_ERP_SETTINGS: ErpSettingsState = {
+export const DEFAULT_ERP_SETTINGS: ExtendedSettingsState = {
+  schemaVersion: SETTINGS_SCHEMA_VERSION,
+  defaultWarehouseId: "wh-lhr-1",
+  fiscalYearStartMonth: 7,
+  lockEntriesBeforeDate: "",
   company: {
     name: "Saifi Butt Traders",
     tagline: "Wholesale, Retail & Multi-Warehouse Distribution",
@@ -333,7 +478,7 @@ export const DEFAULT_ERP_SETTINGS: ErpSettingsState = {
   },
   security: {
     autoLockMinutes: 30,
-    requireConfirmOnLogout: false,
+    requireConfirmOnLogout: true,
     activeUserId: "usr-admin-1",
     activeEmail: "admin@saifibutttraders.com",
     savedLoginEmail: "admin@saifibutttraders.com",
@@ -362,7 +507,33 @@ export const DEFAULT_ERP_SETTINGS: ErpSettingsState = {
       },
     ],
   },
+  allowInvoiceDiscountEdit: true,
+  requireCustomerOnCreditInvoice: true,
+  lockPostedInvoices: false,
+  invoiceNumberPattern: "{PREFIX}-{SEQ}",
+  invoiceSequencePadLength: 4,
+  printCopiesCount: 1,
+  showTaxAndRegOnPrint: true,
+  showCompanyHeaderOnPrint: true,
+  creditLimitBehavior: "warn",
+  creditGraceDays: 7,
+  defaultReorderQty: 25,
+  autoAlertOnZeroStock: true,
+  requireExpenseNote: false,
+  maxExpenseWithoutApprovalPkr: 50000,
+  lastBackupAtIso: "",
 };
+
+export function cloneSettingsState<T>(data: T): T {
+  try {
+    if (typeof structuredClone === "function") {
+      return structuredClone(data);
+    }
+  } catch {
+    // fallback below
+  }
+  return JSON.parse(JSON.stringify(data)) as T;
+}
 
 export function getActiveUserRole(
   settings: ErpSettingsState
@@ -384,9 +555,21 @@ export function canUserAccessTab(
   return perm ? perm.allowed : true;
 }
 
+export function canUserPerformAction(
+  settings: ErpSettingsState,
+  tabId: TabId,
+  action: PermissionAction
+): boolean {
+  const role = getActiveUserRole(settings);
+  if (!role) return true;
+  const perm = role.permissions.find((p) => p.tabId === tabId);
+  if (!perm || !perm.allowed) return false;
+  return Boolean(perm.actions[action]);
+}
+
 export function createEmptyRole(): UserRole {
   return {
-    id: `role-${Date.now()}`,
+    id: createSafeId("role"),
     name: "",
     description: "",
     isSystemRole: false,
@@ -403,7 +586,8 @@ export function upsertRole(roles: UserRole[], role: UserRole): UserRole[] {
 }
 
 export function deleteRoleById(roles: UserRole[], id: string): UserRole[] {
-  return roles.filter((r) => r.id !== id && !r.isSystemRole);
+  const remaining = roles.filter((r) => r.id !== id || r.isSystemRole);
+  return remaining.length > 0 ? remaining : roles;
 }
 
 export function toggleRoleTabAllowed(
@@ -437,12 +621,20 @@ export function toggleRoleAction(
     ...role,
     permissions: role.permissions.map((p) => {
       if (p.tabId !== tabId) return p;
-      const nextActions = { ...p.actions, [action]: enabled };
+      const nextActions = {
+        ...p.actions,
+        [action]: enabled,
+        ...(action === "view" && !enabled
+          ? { create: false, edit: false, delete: false }
+          : {}),
+      };
+      if (enabled && action !== "view") {
+        nextActions.view = true;
+      }
       const anyActionEnabled = Object.values(nextActions).some(Boolean);
       return {
         ...p,
-        allowed:
-          action === "view" ? enabled || anyActionEnabled : p.allowed || enabled,
+        allowed: action === "view" ? enabled : p.allowed || anyActionEnabled,
         actions: nextActions,
       };
     }),
@@ -454,7 +646,7 @@ export function createEmptySystemUser(
   defaultWarehouseId: string
 ): SystemUser {
   return {
-    id: `usr-${Date.now()}`,
+    id: createSafeId("usr"),
     fullName: "",
     username: "",
     email: "",
@@ -481,13 +673,16 @@ export function deleteSystemUserById(
   users: SystemUser[],
   id: string
 ): SystemUser[] {
+  if (id === "usr-admin-1") return users;
   return users.filter((u) => u.id !== id);
 }
 
 export function createEmptyWarehouse(): Warehouse {
-  const uniqueSuffix = Date.now().toString().slice(-4);
+  const uniqueSuffix = `${Date.now().toString().slice(-3)}${Math.floor(
+    Math.random() * 9 + 1
+  )}`;
   return {
-    id: `wh-${Date.now()}`,
+    id: createSafeId("wh"),
     code: `W${uniqueSuffix}`,
     name: "",
     city: "",
@@ -501,7 +696,7 @@ export function createEmptyWarehouse(): Warehouse {
 
 export function createEmptySalesAgent(defaultWarehouseId: string): SalesAgent {
   return {
-    id: `agt-${Date.now()}`,
+    id: createSafeId("agt"),
     name: "",
     role: "Field Salesman",
     phone: "",
@@ -556,127 +751,573 @@ export function deleteSalesAgentById(
   return agents.filter((a) => a.id !== id);
 }
 
-export function validateSettings(state: ErpSettingsState): string[] {
-  const errors: string[] = [];
+export function validateSettingsDetailed(
+  state: ErpSettingsState
+): ValidationIssue[] {
+  const ext = state as ExtendedSettingsState;
+  const issues: ValidationIssue[] = [];
+
   if (!state.company.name.trim()) {
-    errors.push("Company Name is required.");
+    issues.push({ message: "Company Name is required.", section: "company" });
   }
+
   const activeWarehouses = state.warehouses.filter((w) => w.isActive);
   if (activeWarehouses.length === 0) {
-    errors.push("At least one active warehouse is required.");
+    issues.push({
+      message: "At least one active warehouse is required.",
+      section: "warehouses",
+    });
   }
+
+  if (ext.defaultWarehouseId) {
+    const defaultWh = state.warehouses.find(
+      (w) => w.id === ext.defaultWarehouseId
+    );
+    if (!defaultWh || !defaultWh.isActive) {
+      issues.push({
+        message: "Default warehouse must exist and stay active.",
+        section: "warehouses",
+      });
+    }
+  }
+
+  const seenCodes = new Set<string>();
+  const seenPrefixes = new Set<string>();
   state.warehouses.forEach((w, index) => {
     if (!w.name.trim()) {
-      errors.push(`Warehouse #${index + 1} name is required.`);
+      issues.push({
+        message: `Warehouse #${index + 1} name is required.`,
+        section: "warehouses",
+      });
     }
     if (!w.city.trim()) {
-      errors.push(`Warehouse #${index + 1} city is required.`);
+      issues.push({
+        message: `Warehouse #${index + 1} city is required.`,
+        section: "warehouses",
+      });
+    }
+    const cleanCode = w.code.trim().toUpperCase();
+    if (!cleanCode) {
+      issues.push({
+        message: `Warehouse #${index + 1} short code is required.`,
+        section: "warehouses",
+      });
+    } else if (seenCodes.has(cleanCode)) {
+      issues.push({
+        message: `Duplicate warehouse code "${cleanCode}".`,
+        section: "warehouses",
+      });
+    } else {
+      seenCodes.add(cleanCode);
+    }
+
+    const cleanPrefix = (w.invoicePrefix || "").trim().toUpperCase();
+    if (!cleanPrefix) {
+      issues.push({
+        message: `Warehouse #${index + 1} invoice prefix is required.`,
+        section: "warehouses",
+      });
+    } else if (seenPrefixes.has(cleanPrefix)) {
+      issues.push({
+        message: `Duplicate invoice prefix "${cleanPrefix}".`,
+        section: "warehouses",
+      });
+    } else {
+      seenPrefixes.add(cleanPrefix);
     }
   });
+
+  const seenRoleNames = new Set<string>();
   state.roles.forEach((r, index) => {
-    if (!r.name.trim()) {
-      errors.push(`Role #${index + 1} name is required.`);
+    const trimmedName = r.name.trim();
+    if (!trimmedName) {
+      issues.push({
+        message: `Role #${index + 1} name is required.`,
+        section: "roles-permissions",
+      });
+    } else {
+      const lowerName = trimmedName.toLowerCase();
+      if (seenRoleNames.has(lowerName)) {
+        issues.push({
+          message: `Duplicate role name "${trimmedName}".`,
+          section: "roles-permissions",
+        });
+      } else {
+        seenRoleNames.add(lowerName);
+      }
     }
   });
+
+  const seenUsernames = new Set<string>();
+  const seenEmails = new Set<string>();
   state.users.forEach((u, index) => {
     if (!u.fullName.trim()) {
-      errors.push(`User #${index + 1} name is required.`);
+      issues.push({
+        message: `User #${index + 1} name is required.`,
+        section: "users",
+      });
+    }
+    const cleanUsername = (u.username || "").trim().toLowerCase();
+    if (cleanUsername) {
+      if (seenUsernames.has(cleanUsername)) {
+        issues.push({
+          message: `Duplicate username "${u.username.trim()}".`,
+          section: "users",
+        });
+      } else {
+        seenUsernames.add(cleanUsername);
+      }
+    }
+    const cleanEmail = (u.email || "").trim().toLowerCase();
+    if (cleanEmail) {
+      if (seenEmails.has(cleanEmail)) {
+        issues.push({
+          message: `Duplicate user email "${u.email.trim()}".`,
+          section: "users",
+        });
+      } else {
+        seenEmails.add(cleanEmail);
+      }
     }
   });
-  return errors;
+
+  state.priceTiers.forEach((tier) => {
+    if (tier.defaultDiscountPercent < 0 || tier.defaultDiscountPercent > 100) {
+      issues.push({
+        message: `${tier.label}: discount must be between 0% and 100%.`,
+        section: "pricing",
+      });
+    }
+    if (tier.creditDays < 0) {
+      issues.push({
+        message: `${tier.label}: credit days cannot be negative.`,
+        section: "pricing",
+      });
+    }
+    if (tier.maxCreditLimit < 0) {
+      issues.push({
+        message: `${tier.label}: credit limit cannot be negative.`,
+        section: "pricing",
+      });
+    }
+  });
+
+  if (
+    state.billing.defaultSalesTaxPercent < 0 ||
+    state.billing.defaultSalesTaxPercent > 100
+  ) {
+    issues.push({
+      message: "Default Sales Tax must be between 0% and 100%.",
+      section: "billing",
+    });
+  }
+  if (
+    state.billing.defaultWithholdingPercent < 0 ||
+    state.billing.defaultWithholdingPercent > 100
+  ) {
+    issues.push({
+      message: "Withholding Tax Rate must be between 0% and 100%.",
+      section: "billing",
+    });
+  }
+  if (state.billing.nextInvoiceSequence < 1) {
+    issues.push({
+      message: "Next Invoice Number must be at least 1.",
+      section: "billing",
+    });
+  }
+  if (
+    toSafeNumber(ext.invoiceSequencePadLength, 4) < 1 ||
+    toSafeNumber(ext.invoiceSequencePadLength, 4) > 8
+  ) {
+    issues.push({
+      message: "Invoice Number Padding must be between 1 and 8 digits.",
+      section: "billing",
+    });
+  }
+  if (
+    toSafeNumber(ext.printCopiesCount, 1) < 1 ||
+    toSafeNumber(ext.printCopiesCount, 1) > 5
+  ) {
+    issues.push({
+      message: "Print Copies count must be between 1 and 5.",
+      section: "billing",
+    });
+  }
+  if (toSafeNumber(ext.creditGraceDays, 0) < 0) {
+    issues.push({
+      message: "Credit Grace Days cannot be negative.",
+      section: "billing",
+    });
+  }
+
+  if (toSafeNumber(state.inventoryRules.lowStockThreshold, 0) < 0) {
+    issues.push({
+      message: "Low Stock Alert Threshold cannot be negative.",
+      section: "inventory-rules",
+    });
+  }
+  if (toSafeNumber(ext.defaultReorderQty, 0) < 0) {
+    issues.push({
+      message: "Default Reorder Quantity cannot be negative.",
+      section: "inventory-rules",
+    });
+  }
+
+  const anyPaymentEnabled = Object.values(state.paymentMethods).some(Boolean);
+  if (!anyPaymentEnabled) {
+    issues.push({
+      message: "At least one payment mode must stay enabled.",
+      section: "payments",
+    });
+  }
+
+  if (toSafeNumber(ext.maxExpenseWithoutApprovalPkr, 0) < 0) {
+    issues.push({
+      message: "Expense approval limit cannot be negative.",
+      section: "security-backup",
+    });
+  }
+
+  const fiscalMonth = toSafeNumber(ext.fiscalYearStartMonth, 7);
+  if (fiscalMonth < 1 || fiscalMonth > 12) {
+    issues.push({
+      message: "Fiscal Year Start Month must be between 1 and 12.",
+      section: "security-backup",
+    });
+  }
+
+  const lockDate = (ext.lockEntriesBeforeDate || "").trim();
+  if (lockDate && !/^\d{4}-\d{2}-\d{2}$/.test(lockDate)) {
+    issues.push({
+      message: "Accounting lock date must be in YYYY-MM-DD format.",
+      section: "security-backup",
+    });
+  }
+
+  const activeUserObj = state.users.find(
+    (u) => u.id === state.security.activeUserId
+  );
+  if (activeUserObj && !activeUserObj.isActive) {
+    issues.push({
+      message: "Selected active user is currently marked inactive.",
+      section: "security-backup",
+    });
+  }
+
+  return issues;
+}
+
+export function validateSettings(state: ErpSettingsState): string[] {
+  return validateSettingsDetailed(state).map((item) => item.message);
+}
+
+function mergeSettingsWithDefaults(
+  raw: Partial<ExtendedSettingsState> | null | undefined
+): ExtendedSettingsState {
+  const parsed = raw && typeof raw === "object" ? raw : {};
+  const rawBilling =
+    parsed.billing || ({} as Partial<ErpSettingsState["billing"]>);
+  const rawInv =
+    parsed.inventoryRules ||
+    ({} as Partial<ErpSettingsState["inventoryRules"]>);
+  const rawSec =
+    parsed.security || ({} as Partial<ErpSettingsState["security"]>);
+  const rawCompany =
+    parsed.company || ({} as Partial<ErpSettingsState["company"]>);
+  const rawPaid =
+    parsed.paidService || ({} as Partial<ErpSettingsState["paidService"]>);
+
+  const mergedClients = syncClientStatuses(
+    rawPaid.clients ?? DEFAULT_ERP_SETTINGS.paidService.clients
+  );
+
+  const mergedWarehouses = parsed.warehouses?.length
+    ? parsed.warehouses.map((w, idx) => {
+        const fallbackWh =
+          DEFAULT_ERP_SETTINGS.warehouses[idx] ??
+          DEFAULT_ERP_SETTINGS.warehouses[0];
+        const cleanCode = String(w.code ?? "").trim().toUpperCase();
+        return {
+          ...fallbackWh,
+          ...w,
+          name: String(w.name ?? "").trim() || fallbackWh.name,
+          city: String(w.city ?? "").trim() || fallbackWh.city,
+          code: cleanCode || fallbackWh.code,
+          invoicePrefix:
+            String(w.invoicePrefix ?? "").trim().toUpperCase() ||
+            `SBT-${cleanCode || fallbackWh.code}`,
+          isActive: Boolean(w.isActive ?? true),
+        };
+      })
+    : DEFAULT_ERP_SETTINGS.warehouses;
+
+  const activeWhIds = new Set(
+    mergedWarehouses.filter((w) => w.isActive).map((w) => w.id)
+  );
+  const resolvedDefaultWarehouseId =
+    parsed.defaultWarehouseId && activeWhIds.has(parsed.defaultWarehouseId)
+      ? parsed.defaultWarehouseId
+      : mergedWarehouses.find((w) => w.isActive)?.id ??
+        mergedWarehouses[0]?.id ??
+        "wh-lhr-1";
+
+  const mergedPayments = {
+    ...DEFAULT_ERP_SETTINGS.paymentMethods,
+    ...(parsed.paymentMethods || {}),
+  };
+  const hasAnyPayment = Object.values(mergedPayments).some(Boolean);
+
+  const pattern: InvoiceNumberPattern =
+    parsed.invoiceNumberPattern === "{PREFIX}-{YY}-{SEQ}" ||
+    parsed.invoiceNumberPattern === "{PREFIX}-{YYYY}-{SEQ}" ||
+    parsed.invoiceNumberPattern === "{PREFIX}-{SEQ}"
+      ? parsed.invoiceNumberPattern
+      : "{PREFIX}-{SEQ}";
+
+  const creditBehavior: CreditLimitBehavior =
+    parsed.creditLimitBehavior === "block" ? "block" : "warn";
+
+  const fiscalMonth = clampNumber(
+    Math.round(toSafeNumber(parsed.fiscalYearStartMonth, 7)),
+    1,
+    12
+  );
+
+  const rawLockDate = String(parsed.lockEntriesBeforeDate ?? "").trim();
+  const safeLockDate = /^\d{4}-\d{2}-\d{2}$/.test(rawLockDate)
+    ? rawLockDate
+    : "";
+
+  return {
+    ...DEFAULT_ERP_SETTINGS,
+    ...parsed,
+    schemaVersion: SETTINGS_SCHEMA_VERSION,
+    defaultWarehouseId: resolvedDefaultWarehouseId,
+    fiscalYearStartMonth: fiscalMonth,
+    lockEntriesBeforeDate: safeLockDate,
+    company: {
+      ...DEFAULT_ERP_SETTINGS.company,
+      ...rawCompany,
+      name: String(rawCompany.name ?? DEFAULT_ERP_SETTINGS.company.name),
+      tagline: String(rawCompany.tagline ?? ""),
+      ntn: String(rawCompany.ntn ?? ""),
+      strn: String(rawCompany.strn ?? ""),
+      phone: String(rawCompany.phone ?? ""),
+      email: String(rawCompany.email ?? ""),
+      headOfficeAddress: String(rawCompany.headOfficeAddress ?? ""),
+      invoiceFooterNote: String(
+        rawCompany.invoiceFooterNote ??
+          DEFAULT_ERP_SETTINGS.company.invoiceFooterNote
+      ),
+    },
+    billing: {
+      ...DEFAULT_ERP_SETTINGS.billing,
+      ...rawBilling,
+      currencyCode: "PKR",
+      currencySymbol: "Rs.",
+      defaultSalesTaxPercent: toSafeNumber(
+        rawBilling.defaultSalesTaxPercent,
+        DEFAULT_ERP_SETTINGS.billing.defaultSalesTaxPercent
+      ),
+      applyWithholdingTax: Boolean(
+        rawBilling.applyWithholdingTax ??
+          DEFAULT_ERP_SETTINGS.billing.applyWithholdingTax
+      ),
+      defaultWithholdingPercent: toSafeNumber(
+        rawBilling.defaultWithholdingPercent,
+        DEFAULT_ERP_SETTINGS.billing.defaultWithholdingPercent
+      ),
+      nextInvoiceSequence: Math.max(
+        1,
+        toSafeNumber(
+          rawBilling.nextInvoiceSequence,
+          DEFAULT_ERP_SETTINGS.billing.nextInvoiceSequence
+        )
+      ),
+    },
+    inventoryRules: {
+      ...DEFAULT_ERP_SETTINGS.inventoryRules,
+      ...rawInv,
+      lowStockThreshold: toSafeNumber(
+        rawInv.lowStockThreshold,
+        DEFAULT_ERP_SETTINGS.inventoryRules.lowStockThreshold
+      ),
+      allowNegativeStock: Boolean(
+        rawInv.allowNegativeStock ??
+          DEFAULT_ERP_SETTINGS.inventoryRules.allowNegativeStock
+      ),
+      requireWarehouseOnStockMove: Boolean(
+        rawInv.requireWarehouseOnStockMove ??
+          DEFAULT_ERP_SETTINGS.inventoryRules.requireWarehouseOnStockMove
+      ),
+    },
+    paymentMethods: hasAnyPayment
+      ? mergedPayments
+      : DEFAULT_ERP_SETTINGS.paymentMethods,
+    security: {
+      ...DEFAULT_ERP_SETTINGS.security,
+      ...rawSec,
+      autoLockMinutes: toSafeNumber(
+        rawSec.autoLockMinutes,
+        DEFAULT_ERP_SETTINGS.security.autoLockMinutes
+      ),
+      requireConfirmOnLogout: Boolean(
+        rawSec.requireConfirmOnLogout ??
+          DEFAULT_ERP_SETTINGS.security.requireConfirmOnLogout
+      ),
+      activeUserId: String(
+        rawSec.activeUserId ?? DEFAULT_ERP_SETTINGS.security.activeUserId
+      ),
+      activeEmail: String(rawSec.activeEmail ?? ""),
+      savedLoginEmail: String(rawSec.savedLoginEmail ?? ""),
+      isLoggedIn: Boolean(
+        rawSec.isLoggedIn ?? DEFAULT_ERP_SETTINGS.security.isLoggedIn
+      ),
+    },
+    paidService: {
+      ...DEFAULT_ERP_SETTINGS.paidService,
+      ...rawPaid,
+      clients: mergedClients,
+    },
+    warehouses: mergedWarehouses,
+    priceTiers: parsed.priceTiers?.length
+      ? parsed.priceTiers
+      : DEFAULT_ERP_SETTINGS.priceTiers,
+    salesAgents: parsed.salesAgents ?? DEFAULT_ERP_SETTINGS.salesAgents,
+    roles: parsed.roles?.length ? parsed.roles : DEFAULT_ERP_SETTINGS.roles,
+    users: parsed.users?.length ? parsed.users : DEFAULT_ERP_SETTINGS.users,
+    allowInvoiceDiscountEdit: Boolean(
+      parsed.allowInvoiceDiscountEdit ??
+        DEFAULT_ERP_SETTINGS.allowInvoiceDiscountEdit
+    ),
+    requireCustomerOnCreditInvoice: Boolean(
+      parsed.requireCustomerOnCreditInvoice ??
+        DEFAULT_ERP_SETTINGS.requireCustomerOnCreditInvoice
+    ),
+    lockPostedInvoices: Boolean(
+      parsed.lockPostedInvoices ?? DEFAULT_ERP_SETTINGS.lockPostedInvoices
+    ),
+    invoiceNumberPattern: pattern,
+    invoiceSequencePadLength: clampNumber(
+      Math.round(
+        toSafeNumber(
+          parsed.invoiceSequencePadLength,
+          DEFAULT_ERP_SETTINGS.invoiceSequencePadLength ?? 4
+        )
+      ),
+      1,
+      8
+    ),
+    printCopiesCount: clampNumber(
+      Math.round(
+        toSafeNumber(
+          parsed.printCopiesCount,
+          DEFAULT_ERP_SETTINGS.printCopiesCount ?? 1
+        )
+      ),
+      1,
+      5
+    ),
+    showTaxAndRegOnPrint: Boolean(
+      parsed.showTaxAndRegOnPrint ??
+        DEFAULT_ERP_SETTINGS.showTaxAndRegOnPrint
+    ),
+    showCompanyHeaderOnPrint: Boolean(
+      parsed.showCompanyHeaderOnPrint ??
+        DEFAULT_ERP_SETTINGS.showCompanyHeaderOnPrint
+    ),
+    creditLimitBehavior: creditBehavior,
+    creditGraceDays: Math.max(
+      0,
+      Math.round(
+        toSafeNumber(
+          parsed.creditGraceDays,
+          DEFAULT_ERP_SETTINGS.creditGraceDays ?? 7
+        )
+      )
+    ),
+    defaultReorderQty: toSafeNumber(
+      parsed.defaultReorderQty,
+      DEFAULT_ERP_SETTINGS.defaultReorderQty ?? 25
+    ),
+    autoAlertOnZeroStock: Boolean(
+      parsed.autoAlertOnZeroStock ?? DEFAULT_ERP_SETTINGS.autoAlertOnZeroStock
+    ),
+    requireExpenseNote: Boolean(
+      parsed.requireExpenseNote ?? DEFAULT_ERP_SETTINGS.requireExpenseNote
+    ),
+    maxExpenseWithoutApprovalPkr: Math.max(
+      0,
+      toSafeNumber(
+        parsed.maxExpenseWithoutApprovalPkr,
+        DEFAULT_ERP_SETTINGS.maxExpenseWithoutApprovalPkr ?? 50000
+      )
+    ),
+    lastBackupAtIso: String(parsed.lastBackupAtIso ?? ""),
+  };
+}
+
+function unwrapBackupPayload(
+  rawJson: string
+): Partial<ExtendedSettingsState> | null {
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const envelope = parsed as Partial<SettingsBackupEnvelope>;
+    if (
+      envelope.settings &&
+      typeof envelope.settings === "object" &&
+      !Array.isArray(envelope.settings)
+    ) {
+      return envelope.settings;
+    }
+    return parsed as Partial<ExtendedSettingsState>;
+  } catch {
+    return null;
+  }
 }
 
 export function loadPersistedSettings(): ErpSettingsState {
-  if (typeof window === "undefined") return DEFAULT_ERP_SETTINGS;
+  if (typeof window === "undefined") return cloneSettingsState(DEFAULT_ERP_SETTINGS);
   try {
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_ERP_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<ErpSettingsState>;
-    const mergedClients = syncClientStatuses(
-      parsed.paidService?.clients ?? DEFAULT_ERP_SETTINGS.paidService.clients
-    );
-    return {
-      ...DEFAULT_ERP_SETTINGS,
-      ...parsed,
-      company: { ...DEFAULT_ERP_SETTINGS.company, ...parsed.company },
-      billing: { ...DEFAULT_ERP_SETTINGS.billing, ...parsed.billing },
-      inventoryRules: {
-        ...DEFAULT_ERP_SETTINGS.inventoryRules,
-        ...parsed.inventoryRules,
-      },
-      paymentMethods: {
-        ...DEFAULT_ERP_SETTINGS.paymentMethods,
-        ...parsed.paymentMethods,
-      },
-      security: { ...DEFAULT_ERP_SETTINGS.security, ...parsed.security },
-      paidService: {
-        ...DEFAULT_ERP_SETTINGS.paidService,
-        ...parsed.paidService,
-        clients: mergedClients,
-      },
-      warehouses: parsed.warehouses?.length
-        ? parsed.warehouses
-        : DEFAULT_ERP_SETTINGS.warehouses,
-      priceTiers: parsed.priceTiers?.length
-        ? parsed.priceTiers
-        : DEFAULT_ERP_SETTINGS.priceTiers,
-      salesAgents: parsed.salesAgents ?? DEFAULT_ERP_SETTINGS.salesAgents,
-      roles: parsed.roles?.length ? parsed.roles : DEFAULT_ERP_SETTINGS.roles,
-      users: parsed.users?.length ? parsed.users : DEFAULT_ERP_SETTINGS.users,
-    };
+    if (!raw) return cloneSettingsState(DEFAULT_ERP_SETTINGS);
+    const parsed = unwrapBackupPayload(raw);
+    if (!parsed) return cloneSettingsState(DEFAULT_ERP_SETTINGS);
+    return mergeSettingsWithDefaults(parsed);
   } catch {
-    return DEFAULT_ERP_SETTINGS;
+    return cloneSettingsState(DEFAULT_ERP_SETTINGS);
   }
 }
 
-export function persistSettings(state: ErpSettingsState): void {
-  if (typeof window === "undefined") return;
-  window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(state));
+export function persistSettings(state: ErpSettingsState): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const normalized = mergeSettingsWithDefaults(state as ExtendedSettingsState);
+    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function exportSettingsJson(state: ErpSettingsState): string {
-  return JSON.stringify(state, null, 2);
+  const normalized = mergeSettingsWithDefaults(state as ExtendedSettingsState);
+  const envelope: SettingsBackupEnvelope = {
+    schemaVersion: SETTINGS_SCHEMA_VERSION,
+    exportedAtIso: new Date().toISOString(),
+    settings: normalized,
+  };
+  return JSON.stringify(envelope, null, 2);
 }
 
 export function parseImportedSettingsJson(
   rawJson: string
 ): ErpSettingsState | null {
-  try {
-    const parsed = JSON.parse(rawJson) as Partial<ErpSettingsState>;
-    if (!parsed || typeof parsed !== "object") return null;
-    const mergedClients = syncClientStatuses(
-      parsed.paidService?.clients ?? DEFAULT_ERP_SETTINGS.paidService.clients
-    );
-    return {
-      ...DEFAULT_ERP_SETTINGS,
-      ...parsed,
-      company: { ...DEFAULT_ERP_SETTINGS.company, ...parsed.company },
-      billing: { ...DEFAULT_ERP_SETTINGS.billing, ...parsed.billing },
-      inventoryRules: {
-        ...DEFAULT_ERP_SETTINGS.inventoryRules,
-        ...parsed.inventoryRules,
-      },
-      paymentMethods: {
-        ...DEFAULT_ERP_SETTINGS.paymentMethods,
-        ...parsed.paymentMethods,
-      },
-      security: { ...DEFAULT_ERP_SETTINGS.security, ...parsed.security },
-      paidService: {
-        ...DEFAULT_ERP_SETTINGS.paidService,
-        ...parsed.paidService,
-        clients: mergedClients,
-      },
-      warehouses: parsed.warehouses?.length
-        ? parsed.warehouses
-        : DEFAULT_ERP_SETTINGS.warehouses,
-      priceTiers: parsed.priceTiers?.length
-        ? parsed.priceTiers
-        : DEFAULT_ERP_SETTINGS.priceTiers,
-      salesAgents: parsed.salesAgents ?? DEFAULT_ERP_SETTINGS.salesAgents,
-      roles: parsed.roles?.length ? parsed.roles : DEFAULT_ERP_SETTINGS.roles,
-      users: parsed.users?.length ? parsed.users : DEFAULT_ERP_SETTINGS.users,
-    };
-  } catch {
-    return null;
-  }
+  const unwrapped = unwrapBackupPayload(rawJson);
+  if (!unwrapped) return null;
+  return mergeSettingsWithDefaults(unwrapped);
 }

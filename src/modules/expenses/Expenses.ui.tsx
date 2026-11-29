@@ -49,6 +49,7 @@ import {
   loadPersistedExpenses,
   PendingExpenseDelete,
   persistExpenses,
+  resolveDefaultExpenseWarehouseId,
   SortDirection,
   toDateInputValue,
   updateExpenseRecord,
@@ -101,7 +102,7 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
 
   const expenses = externalExpenses ?? localExpenses;
   const locked = isPaidServiceLocked(settings);
-  const currencySymbol = settings.billing?.currencySymbol || "Rs.";
+  const currencySymbol = settings.billing?.currencySymbol?.trim() || "Rs.";
 
   const activeWarehouses = useMemo(() => {
     const list = Array.isArray(settings.warehouses) ? settings.warehouses : [];
@@ -113,12 +114,10 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
     [settings.warehouses]
   );
 
-  const defaultWhId = useMemo(() => {
-    if (selectedWarehouseId && selectedWarehouseId !== "ALL") {
-      return selectedWarehouseId;
-    }
-    return activeWarehouses[0]?.id || "wh-w01";
-  }, [selectedWarehouseId, activeWarehouses]);
+  const defaultWhId = useMemo(
+    () => resolveDefaultExpenseWarehouseId(settings, selectedWarehouseId),
+    [settings, selectedWarehouseId]
+  );
 
   const [search, setSearch] = useState<string>("");
   const [categoryFilter, setCategoryFilter] = useState<string>("ALL");
@@ -312,9 +311,9 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
       activeWarehouses.length > 0 &&
       !activeWarehouses.some((w) => w.id === warehouseId)
     ) {
-      setWarehouseId(activeWarehouses[0].id);
+      setWarehouseId(defaultWhId);
     }
-  }, [selectedWarehouseId, activeWarehouses, warehouseId]);
+  }, [selectedWarehouseId, activeWarehouses, warehouseId, defaultWhId]);
 
   useEffect(() => {
     if (!feedback) return;
@@ -472,7 +471,7 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
       category: exp.category || "General",
       amount: String(exp.amount ?? ""),
       paymentMode: exp.paymentMode || "cash",
-      warehouseId: exp.warehouseId || "wh-w01",
+      warehouseId: exp.warehouseId || "wh-lhr-1",
       dateInput: toDateInputValue(exp.dateIso) || toDateInputValue(new Date()),
       note: exp.note || "",
     });
@@ -554,15 +553,18 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
 
     const cleanCategory = category.trim() || "General";
     const numericAmount = Number(amount);
-    const res = createExpenseRecord({
-      title,
-      urduTitle,
-      category: cleanCategory,
-      amount: numericAmount,
-      paymentMode,
-      warehouseId: warehouseId || defaultWhId,
-      note,
-    });
+    const res = createExpenseRecord(
+      {
+        title,
+        urduTitle,
+        category: cleanCategory,
+        amount: numericAmount,
+        paymentMode,
+        warehouseId: warehouseId || defaultWhId,
+        note,
+      },
+      settings
+    );
 
     if (!res.ok || !res.record) {
       setFeedback({
@@ -573,14 +575,17 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
         titleInputRef.current?.focus();
       } else if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
         amountInputRef.current?.focus();
+      } else if (!note.trim()) {
+        noteInputRef.current?.focus();
       }
       return;
     }
 
     const next = [res.record, ...expenses];
+    const baseMsg = `Expense "${res.record.title}" (${currencySymbol} ${res.record.amount.toLocaleString("en-PK")}) recorded.`;
     commitExpenses(
       next,
-      `Expense "${res.record.title}" (${currencySymbol} ${res.record.amount.toLocaleString()}) recorded.`
+      res.warning ? `${baseMsg} Note: ${res.warning}` : baseMsg
     );
     setSelectedRowId(res.record.id);
     setTitle("");
@@ -607,16 +612,21 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
         ? parsedDate.toISOString()
         : existing?.dateIso || new Date().toISOString();
 
-    const res = updateExpenseRecord(expenses, editingExpense.id, {
-      title: editingExpense.title,
-      urduTitle: editingExpense.urduTitle,
-      category: editingExpense.category,
-      amount: Number(editingExpense.amount),
-      paymentMode: editingExpense.paymentMode,
-      warehouseId: editingExpense.warehouseId,
-      dateIso: nextDateIso,
-      note: editingExpense.note,
-    });
+    const res = updateExpenseRecord(
+      expenses,
+      editingExpense.id,
+      {
+        title: editingExpense.title,
+        urduTitle: editingExpense.urduTitle,
+        category: editingExpense.category,
+        amount: Number(editingExpense.amount),
+        paymentMode: editingExpense.paymentMode,
+        warehouseId: editingExpense.warehouseId,
+        dateIso: nextDateIso,
+        note: editingExpense.note,
+      },
+      settings
+    );
 
     if (!res.ok || !res.expenses) {
       setEditError(res.error || "Could not update expense.");
@@ -625,9 +635,12 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
 
     setEditError(null);
     setEditingExpense(null);
+    const label =
+      editingExpense.title.trim() || editingExpense.urduTitle.trim();
+    const baseMsg = `Expense "${label}" updated.`;
     commitExpenses(
       res.expenses,
-      `Expense "${editingExpense.title.trim() || editingExpense.urduTitle.trim()}" updated.`
+      res.warning ? `${baseMsg} Note: ${res.warning}` : baseMsg
     );
   };
 
@@ -744,7 +757,7 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
           </div>
           <div className="mt-1 inline-flex items-baseline gap-1 font-mono text-sm font-extrabold tabular-nums truncate">
             <span>{currencySymbol}</span>
-            <span>{primaryExpenseAmount.toLocaleString()}</span>
+            <span>{primaryExpenseAmount.toLocaleString("en-PK")}</span>
           </div>
         </div>
 
@@ -758,7 +771,7 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
           </div>
           <div className="mt-1 inline-flex items-baseline gap-1 font-mono text-sm font-extrabold tabular-nums text-cyan-300 truncate">
             <span>{currencySymbol}</span>
-            <span>{summary.thisMonthExpense.toLocaleString()}</span>
+            <span>{summary.thisMonthExpense.toLocaleString("en-PK")}</span>
           </div>
         </div>
 
@@ -772,7 +785,7 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
           </div>
           <div className="mt-1 inline-flex items-baseline gap-1 font-mono text-sm font-extrabold tabular-nums truncate">
             <span>{currencySymbol}</span>
-            <span>{summary.thisYearExpense.toLocaleString()}</span>
+            <span>{summary.thisYearExpense.toLocaleString("en-PK")}</span>
           </div>
         </div>
 
@@ -784,7 +797,13 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
             <span className="truncate">
               {periodMode === "ALL_TIME"
                 ? "Top Category"
-                : `${periodMode === "MONTHLY" ? formatMonthKeyLabel(selectedMonth) : periodMode === "YEARLY" ? selectedYear : "Range"} Top Cat`}
+                : `${
+                    periodMode === "MONTHLY"
+                      ? formatMonthKeyLabel(selectedMonth)
+                      : periodMode === "YEARLY"
+                      ? selectedYear
+                      : "Range"
+                  } Top Cat`}
             </span>
             <Tag className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
           </div>
@@ -1131,7 +1150,7 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
                       value: w.id,
                       label: w.name || w.code,
                     }))
-                  : [{ value: "wh-w01", label: "Main Warehouse" }]
+                  : [{ value: "wh-lhr-1", label: "Lahore Central Hub" }]
               }
             />
           </div>
@@ -1173,9 +1192,13 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
           className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono px-0.5"
         >
           <span>
-            Saved title &amp; category lists · ↑↓ Enter select · Enter on Remarks: Save
+            Saved title &amp; category lists · ↑↓ Enter select · Enter on
+            Remarks: Save
           </span>
-          <span>/ Search · Esc Reset filters · ↑↓ Row select · Enter Edit · Del Remove</span>
+          <span>
+            / Search · Esc Reset filters · ↑↓ Row select · Enter Edit · Del
+            Remove
+          </span>
         </div>
       </div>
 
@@ -1341,12 +1364,12 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
         </span>
       </div>
 
-      {/* Ledger Table (No Scroll) */}
+      {/* Ledger Table */}
       <div
         style={surfaceStyle}
         className="flex-1 min-h-0 flex flex-col overflow-hidden"
       >
-        <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
+        <div className="flex-1 min-h-0 overflow-auto flex flex-col">
           <table className="w-full text-left border-collapse text-xs">
             <thead
               style={{
@@ -1354,6 +1377,7 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
                 borderBottom: "1px solid var(--sbt-border)",
                 color: "var(--sbt-text-muted)",
               }}
+              className="sticky top-0 z-10"
             >
               <tr>
                 <th className="py-2 px-3 text-[10px] font-bold uppercase tracking-wider whitespace-nowrap">
@@ -1510,7 +1534,7 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
                       </td>
                       <td className="py-1.5 px-3 text-right font-mono font-bold tabular-nums whitespace-nowrap">
                         {currencySymbol}{" "}
-                        {Number(exp.amount || 0).toLocaleString()}
+                        {Number(exp.amount || 0).toLocaleString("en-PK")}
                       </td>
                       <td
                         onClick={(e) => e.stopPropagation()}
@@ -1596,18 +1620,19 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
           className="px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0"
         >
           <span className="font-mono tabular-nums">
-            Showing {filteredExpenses.length} of {expenses.length} expense records
+            Showing {filteredExpenses.length} of {expenses.length} expense
+            records
           </span>
           <div className="flex items-center gap-3 font-mono tabular-nums">
             {filteredExpenses.length > 0 && (
               <span>
                 Avg: {currencySymbol}{" "}
-                {filteredTotals.averageExpenseAmount.toLocaleString()}
+                {filteredTotals.averageExpenseAmount.toLocaleString("en-PK")}
               </span>
             )}
             <span className="font-semibold text-cyan-300">
               Total Shown: {currencySymbol}{" "}
-              {filteredTotals.filteredTotalAmount.toLocaleString()}
+              {filteredTotals.filteredTotalAmount.toLocaleString("en-PK")}
             </span>
           </div>
         </div>
@@ -1808,7 +1833,7 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
                           value: w.id,
                           label: w.name || w.code,
                         }))
-                      : [{ value: "wh-w01", label: "Main Warehouse" }]
+                      : [{ value: "wh-lhr-1", label: "Lahore Central Hub" }]
                   }
                 />
               </div>
@@ -1908,7 +1933,8 @@ export const ExpensesUi: React.FC<ExpensesUiProps> = ({
                 {pendingDelete.warehouseLabel}
               </div>
               <div className="font-bold text-rose-400 tabular-nums">
-                Amount: {currencySymbol} {pendingDelete.amount.toLocaleString()}
+                Amount: {currencySymbol}{" "}
+                {pendingDelete.amount.toLocaleString("en-PK")}
               </div>
             </div>
           </div>

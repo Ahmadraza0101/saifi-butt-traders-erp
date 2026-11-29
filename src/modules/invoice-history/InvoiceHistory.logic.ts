@@ -1,7 +1,9 @@
 import React from "react";
 import { PaymentModeKey } from "@/types/erp.types";
+import { InventoryItemRecord } from "@/modules/inventory/Inventory.logic";
 import {
   buildThermalReceiptData,
+  getPackMultiplierFromBreakdown,
   print80mmReceipt,
   SavedInvoiceRecord,
   syncHostPrintReceiptStage,
@@ -113,6 +115,7 @@ export interface InvoiceHistorySummary {
 }
 
 export const INVOICES_STORAGE_KEY = "sbt_erp_invoices_v1";
+export const RETURN_INVOICE_STOCK_EVENT = "sbt:return-invoice-stock";
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object") {
@@ -124,13 +127,15 @@ function asRecord(value: unknown): Record<string, unknown> {
 function roundMoney(val: unknown): number {
   const num = Number(val ?? 0);
   if (!Number.isFinite(num)) return 0;
-  return Math.round(num * 100) / 100;
+  const rounded = Math.round(num * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 function roundQty(val: unknown): number {
   const num = Number(val ?? 0);
   if (!Number.isFinite(num)) return 0;
-  return Math.round(num * 10000) / 10000;
+  const rounded = Math.round(num * 10000) / 10000;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 function safeTimestampMs(dateIso?: string): number {
@@ -141,7 +146,8 @@ function safeTimestampMs(dateIso?: string): number {
 
 export function round2(n: number): number {
   if (!Number.isFinite(n)) return 0;
-  return Math.round(n * 100) / 100;
+  const rounded = Math.round(n * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 export function formatHistoryCleanNumber(value: unknown): string {
@@ -293,39 +299,60 @@ export function deleteInvoiceById(
 }
 
 export function buildOrderReturnPayload(
-  inv: SavedInvoiceRecord
+  inv: SavedInvoiceRecord,
+  fallbackWarehouseId?: string,
+  catalogItems?: InventoryItemRecord[]
 ): OrderReturnDeletePayload {
+  const catalog = Array.isArray(catalogItems) ? catalogItems : [];
+
   const items: ReturnedOrderStockItem[] = (inv.items || []).map((line) => {
     const rawLine = asRecord(line);
     const qty = Number(line.qty || 0);
     const safeQty = Number.isFinite(qty) && qty > 0 ? qty : 0;
-    const multiplier = Number(
-      rawLine.packMultiplier ?? rawLine.unitMultiplier ?? rawLine.pcsPerUnit ?? 1
+
+    const itemId =
+      typeof rawLine.itemId === "string"
+        ? rawLine.itemId
+        : typeof rawLine.inventoryItemId === "string"
+          ? rawLine.inventoryItemId
+          : undefined;
+
+    const matchedCatalog = itemId
+      ? catalog.find((c) => c.id === itemId) ?? null
+      : null;
+
+    const explicitMultiplier = Number(
+      rawLine.packMultiplier ?? rawLine.unitMultiplier ?? rawLine.pcsPerUnit ?? 0
     );
-    const safeMultiplier =
-      Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1;
+
+    const profileMultiplier =
+      matchedCatalog && line.sellingMode
+        ? getPackMultiplierFromBreakdown(matchedCatalog, line.sellingMode)
+        : 1;
+
+    const resolvedMultiplier =
+      Number.isFinite(explicitMultiplier) && explicitMultiplier > 0
+        ? explicitMultiplier
+        : profileMultiplier > 0
+          ? profileMultiplier
+          : 1;
 
     return {
-      itemId:
-        typeof rawLine.itemId === "string"
-          ? rawLine.itemId
-          : typeof rawLine.inventoryItemId === "string"
-          ? rawLine.inventoryItemId
-          : undefined,
+      itemId,
       productId:
         typeof rawLine.productId === "string" ? rawLine.productId : undefined,
       name: String(line.name || ""),
       urduName: typeof line.urduName === "string" ? line.urduName : undefined,
       unit: typeof line.unit === "string" ? line.unit : "Pcs",
-      qty: round2(safeQty),
-      packMultiplier: safeMultiplier,
-      returnUnits: round2(safeQty * safeMultiplier),
+      qty: roundQty(safeQty),
+      packMultiplier: resolvedMultiplier,
+      returnUnits: roundQty(safeQty * resolvedMultiplier),
     };
   });
 
   return {
     invoice: inv,
-    warehouseId: inv.warehouseId,
+    warehouseId: inv.warehouseId || fallbackWarehouseId || "wh-main",
     items,
   };
 }
@@ -407,7 +434,13 @@ export function extractProfit(inv: SavedInvoiceRecord): number {
 
     const qty = Number(line.qty || 0);
     const rate = Number(line.unitPrice || 0);
-    const lineTotal = Number(line.lineTotal || qty * rate || 0);
+    const computedGross = qty * rate;
+    const rawLineTotal = Number(l.lineTotal);
+    const lineTotal =
+      Number.isFinite(rawLineTotal) && (rawLineTotal > 0 || computedGross === 0)
+        ? rawLineTotal
+        : computedGross;
+
     const packMultiplier = Number(
       l.packMultiplier ?? l.unitMultiplier ?? l.pcsPerUnit ?? 1
     );
@@ -470,6 +503,7 @@ export function buildWarehouseNameMap(
 ): Record<string, string> {
   const map: Record<string, string> = {};
   for (const wh of warehouses || []) {
+    if (!wh || !wh.id) continue;
     map[wh.id] = wh.name || wh.code || wh.id;
   }
   return map;
@@ -579,13 +613,6 @@ export function extractAvailableMonthsAndYears(
   return { months, years };
 }
 
-/**
- * Overall Business Sales & Profit Calculator for the top KPI cards.
- * Supports:
- * - "ALL_TIME": Complete business sales & profit across all saved invoices
- * - "MONTHLY": Specific month (e.g., "2026-11") sales & profit
- * - "YEARLY": Specific year (e.g., "2026") sales & profit
- */
 export function computeOverallBusinessPeriodSummary(params: {
   indexedInvoices: IndexedInvoice[];
   selectedWarehouseId: string;
@@ -600,6 +627,9 @@ export function computeOverallBusinessPeriodSummary(params: {
     selectedMonthKey,
     selectedYearKey,
   } = params;
+
+  const effectiveMonthKey = selectedMonthKey || getCurrentMonthKey();
+  const effectiveYearKey = selectedYearKey || getCurrentYearKey();
 
   let billedAmount = 0;
   let realizedProfit = 0;
@@ -617,11 +647,11 @@ export function computeOverallBusinessPeriodSummary(params: {
       continue;
     }
 
-    if (mode === "MONTHLY" && item.monthKey !== selectedMonthKey) {
+    if (mode === "MONTHLY" && item.monthKey !== effectiveMonthKey) {
       continue;
     }
 
-    if (mode === "YEARLY" && item.yearKey !== selectedYearKey) {
+    if (mode === "YEARLY" && item.yearKey !== effectiveYearKey) {
       continue;
     }
 
@@ -640,10 +670,10 @@ export function computeOverallBusinessPeriodSummary(params: {
 
   const periodLabel =
     mode === "MONTHLY"
-      ? formatMonthKeyLabel(selectedMonthKey)
+      ? formatMonthKeyLabel(effectiveMonthKey)
       : mode === "YEARLY"
-      ? `Year ${selectedYearKey}`
-      : "All Time";
+        ? `Year ${effectiveYearKey}`
+        : "All Time";
 
   return {
     periodLabel,
@@ -923,7 +953,7 @@ export function executeOrderReturnDispatch(
   }
   if (typeof window !== "undefined") {
     window.dispatchEvent(
-      new CustomEvent<OrderReturnDeletePayload>("sbt:invoice-order-returned", {
+      new CustomEvent<OrderReturnDeletePayload>(RETURN_INVOICE_STOCK_EVENT, {
         detail: payload,
       })
     );
@@ -988,6 +1018,10 @@ export function filterInvoices(
   const fromMs = parseDayStartMs(filters.dateFrom);
   const toMs = parseDayEndMs(filters.dateTo);
   const sortBy = filters.sortBy || "date_desc";
+  const expectedPaymentMode =
+    filters.paymentMode && filters.paymentMode !== "ALL"
+      ? String(filters.paymentMode).toLowerCase()
+      : "ALL";
 
   const matched = list.filter((inv) => {
     if (!inv) return false;
@@ -1001,9 +1035,8 @@ export function filterInvoices(
     }
 
     if (
-      filters.paymentMode &&
-      filters.paymentMode !== "ALL" &&
-      inv.paymentMode !== filters.paymentMode
+      expectedPaymentMode !== "ALL" &&
+      String(inv.paymentMode || "").toLowerCase() !== expectedPaymentMode
     ) {
       return false;
     }

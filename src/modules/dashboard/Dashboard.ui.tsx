@@ -155,6 +155,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
         selectedWarehouseId,
         stockFilter,
         metrics,
+        settings,
       }),
     [
       invoices,
@@ -165,10 +166,11 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
       selectedWarehouseId,
       stockFilter,
       metrics,
+      settings,
     ]
   );
 
-  const currencySymbol = settings.billing?.currencySymbol || "Rs.";
+  const currencySymbol = settings.billing?.currencySymbol?.trim() || "Rs.";
   const netOperating = metrics.totalSales - metrics.totalExpenses;
 
   const activeHoveredDay = useMemo(
@@ -229,6 +231,8 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
       {/* Lock Banner */}
       {locked && (
         <div
+          role="status"
+          aria-live="polite"
           style={{
             backgroundColor: "rgba(239, 68, 68, 0.12)",
             border: "1px solid var(--sbt-danger)",
@@ -268,7 +272,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
             </span>
           </div>
           <div className="text-base font-bold font-mono tabular-nums mt-1 tracking-tight truncate">
-            {currencySymbol} {metrics.totalSales.toLocaleString()}
+            {currencySymbol} {metrics.totalSales.toLocaleString("en-PK")}
           </div>
           <div className="mt-1 flex items-center justify-between gap-1 text-[10px]">
             <span style={{ color: "var(--sbt-text-muted)" }}>Net margin</span>
@@ -303,7 +307,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
             </span>
           </div>
           <div className="text-base font-bold font-mono tabular-nums mt-1 tracking-tight truncate">
-            {currencySymbol} {metrics.totalExpenses.toLocaleString()}
+            {currencySymbol} {metrics.totalExpenses.toLocaleString("en-PK")}
           </div>
           <div className="mt-1 space-y-0.5">
             <div className="flex items-center justify-between text-[10px]">
@@ -346,7 +350,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
           </div>
           <div className="text-sm sm:text-base font-bold font-mono tabular-nums mt-1 tracking-tight truncate">
             <span className="text-sky-400">
-              {currencySymbol} {metrics.customerReceivable.toLocaleString()}
+              {currencySymbol} {metrics.customerReceivable.toLocaleString("en-PK")}
             </span>
             <span
               style={{ color: "var(--sbt-text-muted)" }}
@@ -361,7 +365,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
                   : "text-slate-400"
               }
             >
-              {currencySymbol} {metrics.supplierPayable.toLocaleString()}
+              {currencySymbol} {metrics.supplierPayable.toLocaleString("en-PK")}
             </span>
           </div>
           <div className="mt-1 flex items-center justify-between gap-1 text-[10px]">
@@ -405,14 +409,15 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
             </span>
           </div>
           <div className="text-base font-bold font-mono tabular-nums mt-1 tracking-tight truncate">
-            {currencySymbol} {analytics.stockValue.toLocaleString()}
+            {currencySymbol} {analytics.stockValue.toLocaleString("en-PK")}
           </div>
           <div className="mt-1 flex items-center justify-between gap-1 text-[10px]">
             <span
               style={{ color: "var(--sbt-text-muted)" }}
               className="font-mono tabular-nums truncate"
             >
-              Cost: {currencySymbol} {analytics.stockCostValue.toLocaleString()}
+              Cost: {currencySymbol}{" "}
+              {analytics.stockCostValue.toLocaleString("en-PK")}
             </span>
             <span
               className={`font-mono font-semibold tabular-nums shrink-0 ${
@@ -461,7 +466,8 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
                       period === opt.key
                         ? "var(--sbt-primary)"
                         : "var(--sbt-subtle-bg)",
-                    color: period === opt.key ? "#ffffff" : "var(--sbt-text-muted)",
+                    color:
+                      period === opt.key ? "#ffffff" : "var(--sbt-text-muted)",
                     border: "1px solid var(--sbt-border)",
                   }}
                   className="px-1.5 py-0.5 rounded text-[9px] font-semibold cursor-pointer transition"
@@ -495,7 +501,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
                   key={day.key}
                   onMouseEnter={() => setHoveredDayKey(day.key)}
                   onMouseLeave={() => setHoveredDayKey(null)}
-                  title={`${day.label}: Sales ${currencySymbol} ${day.sales.toLocaleString()} | Expense ${currencySymbol} ${day.expense.toLocaleString()}`}
+                  title={`${day.label}: Sales ${currencySymbol} ${day.sales.toLocaleString("en-PK")} | Expense ${currencySymbol} ${day.expense.toLocaleString("en-PK")}`}
                   className={`h-full flex flex-col items-center justify-end gap-1 rounded px-0.5 transition-colors cursor-default ${
                     isHovered ? "bg-white/[0.04]" : ""
                   }`}
@@ -537,13 +543,13 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
           >
             <span className="text-emerald-400 truncate">
               {activeHoveredDay
-                ? `${activeHoveredDay.label}: ${currencySymbol} ${activeHoveredDay.sales.toLocaleString()}`
-                : `7d Sale: ${currencySymbol} ${analytics.sevenDaySalesTotal.toLocaleString()}`}
+                ? `${activeHoveredDay.label}: ${currencySymbol} ${activeHoveredDay.sales.toLocaleString("en-PK")}`
+                : `7d Sale: ${currencySymbol} ${analytics.sevenDaySalesTotal.toLocaleString("en-PK")}`}
             </span>
             <span className="text-amber-300 shrink-0">
               {activeHoveredDay
-                ? `Exp ${currencySymbol} ${activeHoveredDay.expense.toLocaleString()}`
-                : `Exp ${currencySymbol} ${analytics.sevenDayExpenseTotal.toLocaleString()}`}
+                ? `Exp ${currencySymbol} ${activeHoveredDay.expense.toLocaleString("en-PK")}`
+                : `Exp ${currencySymbol} ${analytics.sevenDayExpenseTotal.toLocaleString("en-PK")}`}
             </span>
           </div>
         </div>
@@ -563,7 +569,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
               className="text-[10px] font-mono tabular-nums"
             >
               Avg Bill: {currencySymbol}{" "}
-              {analytics.avgOrderValue.toLocaleString()}
+              {analytics.avgOrderValue.toLocaleString("en-PK")}
             </span>
           </div>
 
@@ -583,7 +589,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
               </div>
               <div className="font-mono text-xs font-bold tabular-nums text-emerald-400 truncate">
                 {currencySymbol}{" "}
-                {analytics.immediateCollection.toLocaleString()}
+                {analytics.immediateCollection.toLocaleString("en-PK")}
               </div>
             </div>
 
@@ -605,7 +611,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
               </div>
               <div className="font-mono text-xs font-bold tabular-nums text-sky-400 truncate">
                 {currencySymbol}{" "}
-                {analytics.creditSalesTotal.toLocaleString()}
+                {analytics.creditSalesTotal.toLocaleString("en-PK")}
               </div>
             </button>
           </div>
@@ -735,7 +741,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
                       )}
                     </div>
                     <span className="font-mono font-bold tabular-nums text-emerald-400 shrink-0">
-                      {currencySymbol} {item.revenue.toLocaleString()}
+                      {currencySymbol} {item.revenue.toLocaleString("en-PK")}
                     </span>
                   </div>
                 ))}
@@ -767,7 +773,7 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
                     <span className="truncate font-semibold">{cust.name}</span>
                   </div>
                   <span className="font-mono font-bold tabular-nums text-sky-400 shrink-0">
-                    {currencySymbol} {cust.due.toLocaleString()}
+                    {currencySymbol} {cust.due.toLocaleString("en-PK")}
                   </span>
                 </button>
               ))}
@@ -904,7 +910,9 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
                         <span className="inline-flex items-center justify-end gap-1">
                           <ArrowDownLeft className="h-3 w-3 text-emerald-400/80" />
                           {currencySymbol}{" "}
-                          {(inv.totals?.grandTotal || 0).toLocaleString()}
+                          {(inv.totals?.grandTotal || 0).toLocaleString(
+                            "en-PK"
+                          )}
                         </span>
                       </td>
                     </tr>
@@ -983,8 +991,8 @@ export const DashboardUi: React.FC<DashboardUiProps> = ({
                   {stockFilter === "low"
                     ? "No low-stock reorder items right now."
                     : stockFilter === "out"
-                      ? "No out-of-stock items right now."
-                      : "Inventory stock health is optimal."}
+                    ? "No out-of-stock items right now."
+                    : "Inventory stock health is optimal."}
                 </div>
                 <div
                   style={{ color: "var(--sbt-text-muted)" }}

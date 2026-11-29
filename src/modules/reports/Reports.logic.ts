@@ -100,6 +100,13 @@ export interface ResolvedReportsSources {
   inventoryItems: InventoryItemRecord[];
 }
 
+export interface ReportCompanyMeta {
+  name: string;
+  phone: string;
+  address: string;
+  footer: string;
+}
+
 export interface ReportTabMeta {
   key: ReportTabKey;
   label: string;
@@ -156,7 +163,21 @@ function matchesWarehouse(
   selectedWarehouseId: string
 ): boolean {
   if (!selectedWarehouseId || selectedWarehouseId === "ALL") return true;
+  if (!recordWarehouseId) return false;
   return recordWarehouseId === selectedWarehouseId;
+}
+
+export function resolveReportCompanyInfo(
+  settings: ErpSettingsState
+): ReportCompanyMeta {
+  const company = settings?.company;
+
+  return {
+    name: company?.name?.trim() || "Saifi Butt Traders",
+    phone: company?.phone?.trim() || "",
+    address: company?.headOfficeAddress?.trim() || "",
+    footer: company?.invoiceFooterNote?.trim() || "",
+  };
 }
 
 export function resolveReportSources(params: {
@@ -168,7 +189,7 @@ export function resolveReportSources(params: {
   inventoryItems?: InventoryItemRecord[];
 }): ResolvedReportsSources {
   const inventoryItems =
-    params.inventoryItems && params.inventoryItems.length > 0
+    Array.isArray(params.inventoryItems) && params.inventoryItems.length > 0
       ? params.inventoryItems
       : getItemsFromSettings(params.settings);
 
@@ -190,7 +211,7 @@ export function resolveReportSources(params: {
 }
 
 export function getCurrencySymbol(settings: ErpSettingsState): string {
-  const sym = settings.billing?.currencySymbol?.trim();
+  const sym = settings?.billing?.currencySymbol?.trim();
   return sym ? sym : "Rs.";
 }
 
@@ -216,7 +237,7 @@ export function formatReportWarehouseBadge(
   if (!selectedWarehouseId || selectedWarehouseId === "ALL") {
     return "All Warehouses";
   }
-  const matched = (settings.warehouses || []).find(
+  const matched = (settings?.warehouses || []).find(
     (w) => w.id === selectedWarehouseId
   );
   return matched?.name || `Warehouse: ${selectedWarehouseId}`;
@@ -227,12 +248,11 @@ export function formatReportCurrency(
   currencySymbol = "Rs."
 ): string {
   const safe = roundMoney(amount);
+  const symbol = currencySymbol.trim() || "Rs.";
   const absFormatted = Math.abs(safe).toLocaleString("en-PK", {
     maximumFractionDigits: 2,
   });
-  return safe < 0
-    ? `-${currencySymbol} ${absFormatted}`
-    : `${currencySymbol} ${absFormatted}`;
+  return safe < 0 ? `-${symbol} ${absFormatted}` : `${symbol} ${absFormatted}`;
 }
 
 export function toggleReportSortState(
@@ -289,9 +309,12 @@ export function slicePaginatedRows<T>(params: {
     };
   }
 
-  const size = Math.max(1, Number(params.pageSize));
+  const size = Math.max(1, Math.floor(safeNumber(params.pageSize) || 25));
   const totalPages = Math.max(1, Math.ceil(totalCount / size));
-  const currentPage = Math.min(Math.max(1, safeNumber(params.page)), totalPages);
+  const currentPage = Math.min(
+    Math.max(1, Math.floor(safeNumber(params.page) || 1)),
+    totalPages
+  );
   const startOffset = (currentPage - 1) * size;
   const rows = list.slice(startOffset, startOffset + size);
 
@@ -572,7 +595,7 @@ export function buildInventoryReportRows(
       if (!matches) continue;
     }
     const stockQty = roundMoney(getItemTotalStock(item, selectedWarehouseId));
-    const cost = safeNumber(item.costPrice);
+    const cost = Math.max(0, safeNumber(item.costPrice));
     rows.push({
       id: item.id,
       sku: item.sku,

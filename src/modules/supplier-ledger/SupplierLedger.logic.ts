@@ -1,4 +1,4 @@
-import { PaymentModeKey } from "@/types/erp.types";
+import { ErpSettingsState, PaymentModeKey } from "@/types/erp.types";
 
 export interface SupplierLedgerEntry {
   id: string;
@@ -84,18 +84,33 @@ export interface SupplierEntryUpdateInput {
   dateIso: string;
 }
 
+export interface SupplierPaymentModeOption {
+  key: PaymentModeKey;
+  label: string;
+}
+
 export const SUPPLIER_PAGE_SIZE = 50;
 const SUPPLIER_LEDGER_STORAGE_KEY = "sbt_erp_supplier_ledger_v1";
 
-const VALID_PAYMENT_MODES: PaymentModeKey[] = [
-  "cash",
-  "bankTransfer",
-  "cheque",
-  "mobileWallet",
-  "creditAccount",
+const DEFAULT_PAYMENT_MODES: SupplierPaymentModeOption[] = [
+  { key: "cash", label: "Cash" },
+  { key: "bankTransfer", label: "Bank" },
+  { key: "cheque", label: "Cheque" },
+  { key: "mobileWallet", label: "Wallet" },
+  { key: "creditAccount", label: "Khata" },
 ];
 
+const VALID_PAYMENT_MODES: PaymentModeKey[] = DEFAULT_PAYMENT_MODES.map(
+  (m) => m.key
+);
+
 function createUniqueId(prefix: string): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+  }
   const rand = Math.random().toString(36).slice(2, 8);
   return `${prefix}-${Date.now()}-${rand}`;
 }
@@ -176,14 +191,53 @@ export function resolveDefaultWarehouseId(
   return active[0]?.id || "wh-w01";
 }
 
-function normalizePaymentMode(mode: unknown): PaymentModeKey {
+export function resolveSupplierPaymentModes(
+  settings?: ErpSettingsState
+): SupplierPaymentModeOption[] {
+  const configured = settings?.paymentMethods;
+  if (!Array.isArray(configured) || configured.length === 0) {
+    return DEFAULT_PAYMENT_MODES;
+  }
+
+  const enabledModes = configured
+    .filter(
+      (m) =>
+        m &&
+        m.enabled !== false &&
+        VALID_PAYMENT_MODES.includes(m.key as PaymentModeKey)
+    )
+    .map((m) => {
+      const key = m.key as PaymentModeKey;
+      const fallbackLabel =
+        DEFAULT_PAYMENT_MODES.find((d) => d.key === key)?.label || key;
+      return {
+        key,
+        label: String(m.label || "").trim() || fallbackLabel,
+      };
+    });
+
+  return enabledModes.length > 0 ? enabledModes : DEFAULT_PAYMENT_MODES;
+}
+
+export function resolveDefaultPaymentMode(
+  settings?: ErpSettingsState
+): PaymentModeKey {
+  const options = resolveSupplierPaymentModes(settings);
+  return options[0]?.key || "cash";
+}
+
+function normalizePaymentMode(
+  mode: unknown,
+  settings?: ErpSettingsState
+): PaymentModeKey {
+  const fallback = resolveDefaultPaymentMode(settings);
   if (
     typeof mode === "string" &&
     VALID_PAYMENT_MODES.includes(mode as PaymentModeKey)
   ) {
     return mode as PaymentModeKey;
   }
-  return "cash";
+  return fallback;
 }
 
 function sortEntriesLatestFirst(
@@ -192,7 +246,8 @@ function sortEntriesLatestFirst(
   return [...entries].sort((a, b) => {
     const ta = new Date(a.dateIso || 0).getTime();
     const tb = new Date(b.dateIso || 0).getTime();
-    const diff = (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+    const diff =
+      (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
     if (diff !== 0) return diff;
     return String(b.id).localeCompare(String(a.id));
   });
@@ -200,7 +255,8 @@ function sortEntriesLatestFirst(
 
 export function normalizeSupplierEntry(
   raw: Partial<SupplierLedgerEntry>,
-  fallbackSupplierId: string
+  fallbackSupplierId: string,
+  settings?: ErpSettingsState
 ): SupplierLedgerEntry {
   const type: "debit" | "credit" = raw.type === "credit" ? "credit" : "debit";
   const amount = Math.abs(roundLedgerAmount(raw.amount));
@@ -221,7 +277,7 @@ export function normalizeSupplierEntry(
     dateIso,
     type,
     amount,
-    paymentMode: normalizePaymentMode(raw.paymentMode),
+    paymentMode: normalizePaymentMode(raw.paymentMode, settings),
     reference: typeof raw.reference === "string" ? raw.reference.trim() : "",
     note: typeof raw.note === "string" ? raw.note.trim() : "",
   };
@@ -229,7 +285,8 @@ export function normalizeSupplierEntry(
 
 export function normalizeSupplierAccount(
   raw: Partial<SupplierLedgerAccount>,
-  fallbackWarehouseId = "wh-w01"
+  fallbackWarehouseId = "wh-w01",
+  settings?: ErpSettingsState
 ): SupplierLedgerAccount {
   const id =
     typeof raw.id === "string" && raw.id.trim()
@@ -249,14 +306,17 @@ export function normalizeSupplierAccount(
         : fallbackWarehouseId,
     openingBalance: roundLedgerAmount(raw.openingBalance),
     entries: sortEntriesLatestFirst(
-      rawEntries.map((item) => normalizeSupplierEntry(item || {}, id))
+      rawEntries.map((item) =>
+        normalizeSupplierEntry(item || {}, id, settings)
+      )
     ),
   };
 }
 
 export function normalizeSupplierAccounts(
   list: unknown,
-  fallbackWarehouseId = "wh-w01"
+  fallbackWarehouseId = "wh-w01",
+  settings?: ErpSettingsState
 ): SupplierLedgerAccount[] {
   if (!Array.isArray(list)) return [];
   return list
@@ -264,27 +324,33 @@ export function normalizeSupplierAccounts(
     .map((item) =>
       normalizeSupplierAccount(
         item as Partial<SupplierLedgerAccount>,
-        fallbackWarehouseId
+        fallbackWarehouseId,
+        settings
       )
     );
 }
 
-export function loadPersistedSupplierLedger(): SupplierLedgerAccount[] {
+export function loadPersistedSupplierLedger(
+  settings?: ErpSettingsState
+): SupplierLedgerAccount[] {
   if (typeof window === "undefined") return [];
   try {
     const raw = window.localStorage.getItem(SUPPLIER_LEDGER_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return normalizeSupplierAccounts(parsed);
+    return normalizeSupplierAccounts(parsed, "wh-w01", settings);
   } catch {
     return [];
   }
 }
 
-export function persistSupplierLedger(accounts: SupplierLedgerAccount[]): void {
+export function persistSupplierLedger(
+  accounts: SupplierLedgerAccount[],
+  settings?: ErpSettingsState
+): void {
   if (typeof window === "undefined") return;
   try {
-    const normalized = normalizeSupplierAccounts(accounts);
+    const normalized = normalizeSupplierAccounts(accounts, "wh-w01", settings);
     window.localStorage.setItem(
       SUPPLIER_LEDGER_STORAGE_KEY,
       JSON.stringify(normalized)
@@ -444,7 +510,8 @@ export function buildSupplierStatementRows(
   const chronological = [...(account.entries || [])].sort((a, b) => {
     const ta = new Date(a.dateIso || 0).getTime();
     const tb = new Date(b.dateIso || 0).getTime();
-    const diff = (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0);
+    const diff =
+      (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0);
     if (diff !== 0) return diff;
     return String(a.id).localeCompare(String(b.id));
   });
@@ -519,13 +586,17 @@ export function hasDuplicateSupplierEntry(
   if (!account) return false;
   const candDay = toDateInputValue(candidate.dateIso);
   const candAmt = roundLedgerAmount(candidate.amount);
-  const candRef = String(candidate.reference || "").trim().toLowerCase();
+  const candRef = String(candidate.reference || "")
+    .trim()
+    .toLowerCase();
 
   return (account.entries || []).some((entry) => {
     const sameDay = toDateInputValue(entry.dateIso) === candDay;
     const sameType = entry.type === candidate.type;
     const sameAmt = roundLedgerAmount(entry.amount) === candAmt;
-    const entryRef = String(entry.reference || "").trim().toLowerCase();
+    const entryRef = String(entry.reference || "")
+      .trim()
+      .toLowerCase();
     const sameRef = !candRef || !entryRef || candRef === entryRef;
     return sameDay && sameType && sameAmt && sameRef;
   });
@@ -545,8 +616,28 @@ export function buildSupplierStatementCsv(
   };
 
   const lines = [
-    ["Supplier", account.name, "City", account.city || "", "Currency", currencySymbol].map(esc).join(","),
-    ["Date", "Type", "Payment Mode", "Reference", "Note", "Credit (+)", "Debit (-)", "Running Balance"].map(esc).join(","),
+    [
+      "Supplier",
+      account.name,
+      "City",
+      account.city || "",
+      "Currency",
+      currencySymbol,
+    ]
+      .map(esc)
+      .join(","),
+    [
+      "Date",
+      "Type",
+      "Payment Mode",
+      "Reference",
+      "Note",
+      "Credit (+)",
+      "Debit (-)",
+      "Running Balance",
+    ]
+      .map(esc)
+      .join(","),
     ...rows.map((r) =>
       [
         toDateInputValue(r.dateIso),
@@ -676,7 +767,8 @@ export function updateSupplierAccountById(
 
 export function addLedgerEntryToSupplier(
   accounts: SupplierLedgerAccount[],
-  params: SupplierEntryInput
+  params: SupplierEntryInput,
+  settings?: ErpSettingsState
 ): { ok: boolean; error?: string; nextAccounts?: SupplierLedgerAccount[] } {
   if (!params.supplierId) {
     return { ok: false, error: "Select a supplier account first." };
@@ -703,7 +795,8 @@ export function addLedgerEntryToSupplier(
       reference: params.reference,
       note: params.note,
     },
-    params.supplierId
+    params.supplierId,
+    settings
   );
 
   const nextAccounts = accounts.map((acc) => {
@@ -720,7 +813,8 @@ export function addLedgerEntryToSupplier(
 export function updateLedgerEntryInSupplier(
   accounts: SupplierLedgerAccount[],
   supplierId: string,
-  params: SupplierEntryUpdateInput
+  params: SupplierEntryUpdateInput,
+  settings?: ErpSettingsState
 ): { ok: boolean; error?: string; nextAccounts?: SupplierLedgerAccount[] } {
   const rawAmt = safeFiniteNumber(params.amount, NaN);
   if (!Number.isFinite(rawAmt) || rawAmt <= 0) {
@@ -741,7 +835,8 @@ export function updateLedgerEntryInSupplier(
           note: params.note,
           dateIso: toEntryIsoDate(toDateInputValue(params.dateIso)),
         },
-        supplierId
+        supplierId,
+        settings
       );
     });
     return {

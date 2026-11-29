@@ -1,4 +1,8 @@
-import { PaymentModeKey } from "@/types/erp.types";
+import {
+  getEffectiveDefaultWarehouseId,
+  isDateLockedByFiscalCutoff,
+} from "@/modules/settings/Settings.logic";
+import { ErpSettingsState, PaymentModeKey } from "@/types/erp.types";
 
 export interface CustomerLedgerEntry {
   id: string;
@@ -54,8 +58,21 @@ export interface StatementFilterParams {
   sortOrder: StatementSortOrder;
 }
 
+export interface PaymentModeOption {
+  key: PaymentModeKey;
+  label: string;
+}
+
 export const CUSTOMER_PAGE_SIZE = 50;
 const CUSTOMER_LEDGER_STORAGE_KEY = "sbt_erp_customer_ledger_v1";
+
+const ALL_PAYMENT_MODES: PaymentModeOption[] = [
+  { key: "cash", label: "Cash" },
+  { key: "bankTransfer", label: "Bank" },
+  { key: "cheque", label: "Cheque" },
+  { key: "mobileWallet", label: "Wallet" },
+  { key: "creditAccount", label: "Khata" },
+];
 
 export function safeFiniteNumber(value: unknown, fallback = 0): number {
   const num = Number(value);
@@ -71,12 +88,11 @@ export function formatLedgerMoney(
   currencySymbol: string
 ): string {
   const safe = roundLedgerAmount(amount);
+  const symbol = (currencySymbol || "Rs.").trim() || "Rs.";
   const formatted = Math.abs(safe).toLocaleString("en-PK", {
     maximumFractionDigits: 2,
   });
-  return safe < 0
-    ? `-${currencySymbol} ${formatted}`
-    : `${currencySymbol} ${formatted}`;
+  return safe < 0 ? `-${symbol} ${formatted}` : `${symbol} ${formatted}`;
 }
 
 export function formatLedgerShortDate(dateIso: string): string {
@@ -112,15 +128,29 @@ export function toEntryIsoDate(dateInput: string): string {
 
 export function resolveDefaultWarehouseId(
   warehouses: Array<{ id: string; isActive?: boolean }> | undefined,
-  selectedWarehouseId = "ALL"
+  selectedWarehouseId = "ALL",
+  settings?: ErpSettingsState
 ): string {
   if (selectedWarehouseId && selectedWarehouseId !== "ALL") {
     return selectedWarehouseId;
   }
+  if (settings) {
+    const fromSettings = getEffectiveDefaultWarehouseId(settings);
+    if (fromSettings) return fromSettings;
+  }
   const active = (Array.isArray(warehouses) ? warehouses : []).filter(
     (w) => w && w.isActive !== false
   );
-  return active[0]?.id || "wh-w01";
+  return active[0]?.id || "wh-lhr-1";
+}
+
+export function getEnabledPaymentModes(
+  settings?: ErpSettingsState
+): PaymentModeOption[] {
+  const modes = settings?.paymentMethods;
+  if (!modes) return ALL_PAYMENT_MODES;
+  const enabled = ALL_PAYMENT_MODES.filter((m) => Boolean(modes[m.key]));
+  return enabled.length > 0 ? enabled : [ALL_PAYMENT_MODES[0]];
 }
 
 export function loadPersistedCustomerLedger(): CustomerLedgerAccount[] {
@@ -413,7 +443,7 @@ export function createCustomerAccount(params: {
       urduName: params.urduName?.trim() || "",
       phone: params.phone.trim(),
       city: params.city?.trim() || "",
-      warehouseId: params.warehouseId || "wh-w01",
+      warehouseId: params.warehouseId || "wh-lhr-1",
       openingBalance: roundLedgerAmount(opening),
       entries: [],
     },
@@ -442,6 +472,11 @@ export function updateCustomerAccountById(
     return { ok: false, error: "Opening balance must be a valid number." };
   }
 
+  const exists = accounts.some((a) => a.id === params.customerId);
+  if (!exists) {
+    return { ok: false, error: "Customer account not found." };
+  }
+
   const nextAccounts = accounts.map((acc) => {
     if (acc.id !== params.customerId) return acc;
     return {
@@ -450,7 +485,7 @@ export function updateCustomerAccountById(
       urduName: params.urduName?.trim() || "",
       phone: params.phone.trim(),
       city: params.city?.trim() || "",
-      warehouseId: params.warehouseId || acc.warehouseId || "wh-w01",
+      warehouseId: params.warehouseId || acc.warehouseId || "wh-lhr-1",
       openingBalance: roundLedgerAmount(opening),
     };
   });
@@ -468,6 +503,7 @@ export function addLedgerEntryToCustomer(
     reference?: string;
     note?: string;
     dateIso?: string;
+    settings?: ErpSettingsState;
   }
 ): { ok: boolean; error?: string; nextAccounts?: CustomerLedgerAccount[] } {
   const amt = Number(params.amount);
@@ -478,10 +514,29 @@ export function addLedgerEntryToCustomer(
     return { ok: false, error: "Amount must be greater than 0." };
   }
 
+  const targetAccount = accounts.find((a) => a.id === params.customerId);
+  if (!targetAccount) {
+    return { ok: false, error: "Selected customer account was not found." };
+  }
+
+  const entryIso = params.dateIso || new Date().toISOString();
+  if (
+    params.settings &&
+    isDateLockedByFiscalCutoff(params.settings, entryIso)
+  ) {
+    return {
+      ok: false,
+      error: `Entries before ${
+        (params.settings as { lockEntriesBeforeDate?: string })
+          .lockEntriesBeforeDate
+      } are locked by fiscal cutoff.`,
+    };
+  }
+
   const entry: CustomerLedgerEntry = {
     id: `led-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     customerId: params.customerId,
-    dateIso: params.dateIso || new Date().toISOString(),
+    dateIso: entryIso,
     type: params.type,
     amount: roundLedgerAmount(amt),
     paymentMode: params.paymentMode,

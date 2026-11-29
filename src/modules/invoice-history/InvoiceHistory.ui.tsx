@@ -290,13 +290,16 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
     [settings.warehouses]
   );
 
-  const commitInvoices = (next: SavedInvoiceRecord[]) => {
-    if (!externalInvoices) {
-      setLocalInvoices(next);
-    }
-    persistInvoices(next);
-    onInvoicesChange?.(next);
-  };
+  const commitInvoices = useCallback(
+    (next: SavedInvoiceRecord[]) => {
+      if (!externalInvoices) {
+        setLocalInvoices(next);
+      }
+      persistInvoices(next);
+      onInvoicesChange?.(next);
+    },
+    [externalInvoices, onInvoicesChange]
+  );
 
   const indexedInvoices = useMemo<IndexedInvoice[]>(
     () => indexInvoices(invoices),
@@ -400,8 +403,12 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
 
   const pendingReturnPreview = useMemo(() => {
     if (!pendingDeleteInvoice) return null;
-    return buildOrderReturnPayload(pendingDeleteInvoice);
-  }, [pendingDeleteInvoice]);
+    const fallbackWh =
+      selectedWarehouseId && selectedWarehouseId !== "ALL"
+        ? selectedWarehouseId
+        : settings.warehouses?.[0]?.id || "wh-main";
+    return buildOrderReturnPayload(pendingDeleteInvoice, fallbackWh);
+  }, [pendingDeleteInvoice, selectedWarehouseId, settings.warehouses]);
 
   const handleSelectSuggestion = (item: SavedInvoiceSuggestion) => {
     setSearch(item.customerName);
@@ -445,11 +452,11 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
   };
 
   const handleConfirmReturnStockAndDelete = async () => {
-    if (!pendingDeleteInvoice) return;
+    if (!pendingDeleteInvoice || !pendingReturnPreview) return;
     if (blockIfLocked("return order stock and delete invoices")) return;
 
     const target = pendingDeleteInvoice;
-    const returnPayload = buildOrderReturnPayload(target);
+    const returnPayload = pendingReturnPreview;
 
     await executeOrderReturnDispatch(
       returnPayload,
@@ -554,7 +561,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
         </div>
       )}
 
-      {/* Main Summary & Filter Panel (No Top Patti) */}
+      {/* Main Summary & Filter Panel */}
       <div
         style={panelStyle}
         className="relative z-20 overflow-visible shrink-0 shadow-lg"
@@ -675,7 +682,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
           </div>
         </div>
 
-        {/* Unified Action Row: Left = Customer/Table Search & Filters | Right = High-End Overall Period Segmented Control */}
+        {/* Unified Action Row */}
         <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 overflow-visible">
           <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0 overflow-visible">
             <div
@@ -883,7 +890,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
             )}
           </div>
 
-          {/* High-End ERP Segmented Control for Overall KPI Period */}
+          {/* Segmented Control for Overall KPI Period */}
           <div
             role="group"
             aria-label="Overall sales and profit period"

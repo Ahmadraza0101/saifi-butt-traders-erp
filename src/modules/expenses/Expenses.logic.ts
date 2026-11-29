@@ -1,4 +1,9 @@
-import { PaymentModeKey } from "@/types/erp.types";
+import {
+  ExtendedSettingsState,
+  getEffectiveDefaultWarehouseId,
+  isDateLockedByFiscalCutoff,
+} from "@/modules/settings/Settings.logic";
+import { ErpSettingsState, PaymentModeKey } from "@/types/erp.types";
 
 export interface ExpenseRecord {
   id: string;
@@ -58,6 +63,12 @@ export interface PendingExpenseDelete {
   amount: number;
 }
 
+export interface ExpenseMutationValidation {
+  ok: boolean;
+  error?: string;
+  warning?: string;
+}
+
 export const EXPENSES_STORAGE_KEY = "sbt_erp_expenses_v1";
 
 export const DEFAULT_EXPENSE_CATEGORIES = [
@@ -114,7 +125,7 @@ function sanitizeExpenseRecord(raw: unknown): ExpenseRecord | null {
   const warehouseId =
     typeof obj.warehouseId === "string" && obj.warehouseId.trim()
       ? obj.warehouseId.trim()
-      : "wh-w01";
+      : "wh-lhr-1";
 
   const category =
     typeof obj.category === "string" && obj.category.trim()
@@ -134,6 +145,77 @@ function sanitizeExpenseRecord(raw: unknown): ExpenseRecord | null {
     dateIso: safeDateIso,
     note,
   };
+}
+
+export function resolveDefaultExpenseWarehouseId(
+  settings: ErpSettingsState | undefined,
+  selectedWarehouseId?: string
+): string {
+  if (selectedWarehouseId && selectedWarehouseId !== "ALL") {
+    return selectedWarehouseId;
+  }
+  if (settings) {
+    return getEffectiveDefaultWarehouseId(settings);
+  }
+  return "wh-lhr-1";
+}
+
+export function validateExpenseAgainstSettings(
+  params: {
+    title: string;
+    urduTitle?: string;
+    amount: number;
+    note?: string;
+    dateIso: string;
+  },
+  settings?: ErpSettingsState
+): ExpenseMutationValidation {
+  const cleanTitle = params.title.trim();
+  const cleanUrdu = params.urduTitle?.trim() || "";
+
+  if (!cleanTitle && !cleanUrdu) {
+    return {
+      ok: false,
+      error: "Enter an expense title in English or Urdu.",
+    };
+  }
+
+  const amt = Number(params.amount);
+  if (!Number.isFinite(amt) || amt <= 0) {
+    return {
+      ok: false,
+      error: "Expense amount must be greater than 0.",
+    };
+  }
+
+  if (!settings) {
+    return { ok: true };
+  }
+
+  const ext = settings as ExtendedSettingsState;
+  if (isDateLockedByFiscalCutoff(settings, params.dateIso)) {
+    return {
+      ok: false,
+      error: `Entry date is before the accounting lock cutoff (${ext.lockEntriesBeforeDate}).`,
+    };
+  }
+
+  if (ext.requireExpenseNote && !(params.note || "").trim()) {
+    return {
+      ok: false,
+      error: "Remarks / Note is required by Settings.",
+    };
+  }
+
+  const approvalLimit = Number(ext.maxExpenseWithoutApprovalPkr ?? 0);
+  if (approvalLimit > 0 && amt > approvalLimit) {
+    return {
+      ok: true,
+      warning: `Amount (${amt.toLocaleString("en-PK")}) exceeds the ${approvalLimit.toLocaleString("en-PK")} direct-approval threshold.`,
+    };
+  }
+
+  return { ok: true };
 }
 
 export function extractExpenseTitlePresets(
@@ -401,18 +483,13 @@ function matchesPeriod(
   }
 
   const rowDateStr = toDateInputValue(dt);
-  const hasFrom = Boolean(params.fromDate);
-  const hasTo = Boolean(params.toDate);
-  if (!hasFrom && !hasTo) return true;
+  const cleanFrom = (params.fromDate || "").trim();
+  const cleanTo = (params.toDate || "").trim();
+  if (!cleanFrom && !cleanTo) return true;
 
   const start =
-    hasFrom && hasTo && params.fromDate! > params.toDate!
-      ? params.toDate
-      : params.fromDate;
-  const end =
-    hasFrom && hasTo && params.fromDate! > params.toDate!
-      ? params.fromDate
-      : params.toDate;
+    cleanFrom && cleanTo && cleanFrom > cleanTo ? cleanTo : cleanFrom;
+  const end = cleanFrom && cleanTo && cleanFrom > cleanTo ? cleanFrom : cleanTo;
 
   if (start && rowDateStr < start) return false;
   if (end && rowDateStr > end) return false;
@@ -627,27 +704,27 @@ export function calculateFilteredExpensesTotals(
   };
 }
 
-export function createExpenseRecord(params: {
-  title: string;
-  urduTitle?: string;
-  category: string;
-  amount: number;
-  paymentMode: PaymentModeKey;
-  warehouseId: string;
-  note?: string;
-  dateIso?: string;
-}): { ok: boolean; error?: string; record?: ExpenseRecord } {
+export function createExpenseRecord(
+  params: {
+    title: string;
+    urduTitle?: string;
+    category: string;
+    amount: number;
+    paymentMode: PaymentModeKey;
+    warehouseId: string;
+    note?: string;
+    dateIso?: string;
+  },
+  settings?: ErpSettingsState
+): {
+  ok: boolean;
+  error?: string;
+  warning?: string;
+  record?: ExpenseRecord;
+} {
   const cleanTitle = params.title.trim();
   const cleanUrdu = params.urduTitle?.trim() || "";
-
-  if (!cleanTitle && !cleanUrdu) {
-    return { ok: false, error: "Enter an expense title in English or Urdu." };
-  }
-
   const amt = Number(params.amount);
-  if (!Number.isFinite(amt) || amt <= 0) {
-    return { ok: false, error: "Expense amount must be greater than 0." };
-  }
 
   const resolvedDateIso = params.dateIso
     ? (() => {
@@ -658,8 +735,24 @@ export function createExpenseRecord(params: {
       })()
     : new Date().toISOString();
 
+  const check = validateExpenseAgainstSettings(
+    {
+      title: cleanTitle,
+      urduTitle: cleanUrdu,
+      amount: amt,
+      note: params.note,
+      dateIso: resolvedDateIso,
+    },
+    settings
+  );
+
+  if (!check.ok) {
+    return { ok: false, error: check.error };
+  }
+
   return {
     ok: true,
+    warning: check.warning,
     record: {
       id: `exp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       title: cleanTitle || cleanUrdu,
@@ -667,7 +760,8 @@ export function createExpenseRecord(params: {
       category: params.category.trim() || "General",
       amount: roundExpenseMoney(amt),
       paymentMode: params.paymentMode || "cash",
-      warehouseId: params.warehouseId || "wh-w01",
+      warehouseId:
+        params.warehouseId || resolveDefaultExpenseWarehouseId(settings),
       dateIso: resolvedDateIso,
       note: params.note?.trim() || "",
     },
@@ -686,18 +780,36 @@ export function updateExpenseRecord(
     warehouseId: string;
     note?: string;
     dateIso?: string;
-  }
-): { ok: boolean; error?: string; expenses?: ExpenseRecord[] } {
+  },
+  settings?: ErpSettingsState
+): {
+  ok: boolean;
+  error?: string;
+  warning?: string;
+  expenses?: ExpenseRecord[];
+} {
   const cleanTitle = updates.title.trim();
   const cleanUrdu = updates.urduTitle?.trim() || "";
-
-  if (!cleanTitle && !cleanUrdu) {
-    return { ok: false, error: "Enter an expense title in English or Urdu." };
-  }
-
   const amt = Number(updates.amount);
-  if (!Number.isFinite(amt) || amt <= 0) {
-    return { ok: false, error: "Expense amount must be greater than 0." };
+
+  const existing = (Array.isArray(expenses) ? expenses : []).find(
+    (e) => e.id === expenseId
+  );
+  const nextDateIso = updates.dateIso || existing?.dateIso || new Date().toISOString();
+
+  const check = validateExpenseAgainstSettings(
+    {
+      title: cleanTitle,
+      urduTitle: cleanUrdu,
+      amount: amt,
+      note: updates.note,
+      dateIso: nextDateIso,
+    },
+    settings
+  );
+
+  if (!check.ok) {
+    return { ok: false, error: check.error };
   }
 
   const next = (Array.isArray(expenses) ? expenses : []).map((exp) => {
@@ -709,13 +821,16 @@ export function updateExpenseRecord(
       category: updates.category.trim() || "General",
       amount: roundExpenseMoney(amt),
       paymentMode: updates.paymentMode || exp.paymentMode || "cash",
-      warehouseId: updates.warehouseId || exp.warehouseId || "wh-w01",
-      dateIso: updates.dateIso || exp.dateIso,
+      warehouseId:
+        updates.warehouseId ||
+        exp.warehouseId ||
+        resolveDefaultExpenseWarehouseId(settings),
+      dateIso: nextDateIso,
       note: updates.note?.trim() || "",
     };
   });
 
-  return { ok: true, expenses: next };
+  return { ok: true, warning: check.warning, expenses: next };
 }
 
 export function buildPendingExpenseDelete(

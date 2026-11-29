@@ -176,6 +176,7 @@ export interface InventoryActionResult {
 export interface DoiMetricsResult {
   formattedDays: string;
   dailyBurnRate: number;
+  spanDays: number;
 }
 
 export interface TurnoverMetricsResult {
@@ -260,6 +261,32 @@ function roundUnitRate(value: number): number {
   if (!Number.isFinite(value)) return 0;
   const rounded = Math.round(value * 10000) / 10000;
   return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+export function resolveDefaultWarehouseIdFromSettings(
+  settings: ErpSettingsState,
+  selectedWarehouseId?: string
+): string {
+  const activeWarehouses = (settings.warehouses ?? []).filter(
+    (w) => w && w.isActive !== false
+  );
+  if (
+    selectedWarehouseId &&
+    selectedWarehouseId !== "ALL" &&
+    activeWarehouses.some((w) => w.id === selectedWarehouseId)
+  ) {
+    return selectedWarehouseId;
+  }
+  const configuredDefaultId = (
+    settings as ErpSettingsState & { defaultWarehouseId?: string }
+  ).defaultWarehouseId;
+  if (
+    configuredDefaultId &&
+    activeWarehouses.some((w) => w.id === configuredDefaultId)
+  ) {
+    return configuredDefaultId;
+  }
+  return activeWarehouses[0]?.id || "wh-main";
 }
 
 export function blockNonPositiveNumericKeys(
@@ -822,6 +849,7 @@ export function calculateDoiMetrics(
     return {
       formattedDays: "—",
       dailyBurnRate: 0,
+      spanDays: 0,
     };
   }
 
@@ -843,6 +871,7 @@ export function calculateDoiMetrics(
   return {
     formattedDays: `${Math.round(daysRemaining).toLocaleString()}d`,
     dailyBurnRate,
+    spanDays,
   };
 }
 
@@ -1085,7 +1114,6 @@ export function importInventoryCsvText(params: {
     "innerqty",
     "inner",
     "pcsperbox",
-    "pcsperSubUnit",
     "pcsperunit"
   );
   const idxCost = findCol("costprice", "subunitcost", "cost", "rate", "price");
@@ -1109,6 +1137,10 @@ export function importInventoryCsvText(params: {
   const appendedLogs: InventoryAuditEntry[] = [];
   let importedCount = 0;
   let skippedCount = 0;
+  const targetWh = resolveDefaultWarehouseIdFromSettings(
+    settings,
+    selectedWarehouseId || defaultWarehouseId
+  );
 
   for (let r = 1; r < rows.length; r++) {
     const row = rows[r];
@@ -1178,11 +1210,6 @@ export function importInventoryCsvText(params: {
       subQty * resolvedInnerQty;
     const totalImportedPcs = directPcs > 0 ? directPcs : pcsFromUnits;
 
-    const targetWh =
-      selectedWarehouseId && selectedWarehouseId !== "ALL"
-        ? selectedWarehouseId
-        : defaultWarehouseId;
-
     const upsertRes = upsertInventoryItem(settings, workingItems, {
       id: existingMatch?.id,
       sku:
@@ -1219,6 +1246,7 @@ export function importInventoryCsvText(params: {
 
     const savedItem = workingItems.find(
       (it) =>
+        (existingMatch?.id && it.id === existingMatch.id) ||
         it.name.toLowerCase() === resolvedName.toLowerCase() ||
         (rawSku && it.sku.toLowerCase() === rawSku.toLowerCase())
     );
@@ -1581,11 +1609,10 @@ export function returnOrderStockFromInvoice(
     };
   }
 
-  const targetWhId =
-    String(payload?.warehouseId ?? "").trim() ||
-    String(fallbackWarehouseId ?? "").trim() ||
-    (settings.warehouses ?? []).find((w) => w && w.isActive !== false)?.id ||
-    "wh-main";
+  const targetWhId = resolveDefaultWarehouseIdFromSettings(
+    settings,
+    payload?.warehouseId || fallbackWarehouseId
+  );
 
   const whLabel = resolveWarehouseLabel(settings, targetWhId);
   const nowIso = new Date().toISOString();

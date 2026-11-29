@@ -341,12 +341,14 @@ function writeStorageValue(key: string, value: string): void {
 
 function roundMoney(value: number): number {
   if (!Number.isFinite(value)) return 0;
-  return Math.round(value * 100) / 100;
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 function roundQty(value: number): number {
   if (!Number.isFinite(value)) return 0;
-  return Math.round(value * 10000) / 10000;
+  const rounded = Math.round(value * 10000) / 10000;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 function extractPackMetricsFromItem(
@@ -359,7 +361,10 @@ function extractPackMetricsFromItem(
   subPcs: number;
 } {
   const raw = item as InventoryItemRecord & Record<string, unknown>;
-  const bd = breakdown as (InventoryUnitBreakdown & Record<string, unknown>) | null | undefined;
+  const bd = breakdown as
+    | (InventoryUnitBreakdown & Record<string, unknown>)
+    | null
+    | undefined;
 
   const masterLabel =
     String(
@@ -503,14 +508,18 @@ function extractCustomerAddressFromInvoice(inv: SavedInvoiceRecord): string {
 function extractInvoiceNewReceivableAmount(inv: SavedInvoiceRecord): number {
   const rawInv = inv as SavedInvoiceRecord & Record<string, unknown>;
   const prevBal = roundMoney(
-    Math.max(0, Number(rawInv.previousBalance ?? inv?.totals?.previousBalance ?? 0))
+    Math.max(
+      0,
+      Number(rawInv.previousBalance ?? inv?.totals?.previousBalance ?? 0)
+    )
   );
 
   const explicitNewDue = [
     rawInv.newInvoiceBalanceDue,
     rawInv.invoiceBalanceDue,
   ].find(
-    (v) => v !== undefined && v !== null && v !== "" && Number.isFinite(Number(v))
+    (v) =>
+      v !== undefined && v !== null && v !== "" && Number.isFinite(Number(v))
   );
   if (explicitNewDue !== undefined) {
     return roundMoney(Math.max(0, Number(explicitNewDue)));
@@ -522,7 +531,9 @@ function extractInvoiceNewReceivableAmount(inv: SavedInvoiceRecord): number {
   const currentBillNet = roundMoney(
     Math.max(
       0,
-      Number(inv?.totals?.currentInvoiceTotal ?? Math.max(0, grandTotal - prevBal))
+      Number(
+        inv?.totals?.currentInvoiceTotal ?? Math.max(0, grandTotal - prevBal)
+      )
     )
   );
 
@@ -588,11 +599,11 @@ export function refreshInvoiceHistorySnapshot(params: {
   persistedInvoices?: SavedInvoiceRecord[] | null;
   newlyCreatedInvoice?: SavedInvoiceRecord | null;
 }): SavedInvoiceRecord[] {
-  const mergedByKey = new Map<string, SavedInvoiceRecord>();
-  const sources = [
-    Array.isArray(params.persistedInvoices) ? params.persistedInvoices : [],
-    Array.isArray(params.currentInvoices) ? params.currentInvoices : [],
-  ];
+  const hasPersisted = Array.isArray(params.persistedInvoices);
+  const persistedList = hasPersisted ? params.persistedInvoices! : [];
+  const currentList = Array.isArray(params.currentInvoices)
+    ? params.currentInvoices
+    : [];
 
   const getDedupKey = (inv: SavedInvoiceRecord): string => {
     const num = String(inv.invoiceNumber ?? "").trim();
@@ -600,8 +611,15 @@ export function refreshInvoiceHistorySnapshot(params: {
     return `id:${String(inv.id ?? "").trim()}`;
   };
 
-  for (const list of sources) {
-    for (const inv of list) {
+  const mergedByKey = new Map<string, SavedInvoiceRecord>();
+
+  if (hasPersisted) {
+    for (const inv of persistedList) {
+      if (!inv || (!inv.id && !inv.invoiceNumber)) continue;
+      mergedByKey.set(getDedupKey(inv), inv);
+    }
+  } else {
+    for (const inv of currentList) {
       if (!inv || (!inv.id && !inv.invoiceNumber)) continue;
       mergedByKey.set(getDedupKey(inv), inv);
     }
@@ -1194,7 +1212,8 @@ export function handleCustomerNameChangeWithHistory(params: {
     return {
       customerName: nextCustomerName,
       customerPhone:
-        historical.phone || formatPakistaniMobileInput(params.currentCustomerPhone),
+        historical.phone ||
+        formatPakistaniMobileInput(params.currentCustomerPhone),
       customerAddress:
         historical.address || String(params.currentCustomerAddress ?? ""),
       previousBalance: ledger.previousBalance,
@@ -1586,7 +1605,10 @@ export function resolveItemUnitCostForMode(
   const rawItem = item as InventoryItemRecord & Record<string, unknown>;
   const profile = buildItemInventoryPackProfile(item);
   const normalizedMode = normalizePackUnitMode(sellingMode, "pcs");
-  const packMult = Math.max(1, getPackMultiplierFromBreakdown(item, normalizedMode));
+  const packMult = Math.max(
+    1,
+    getPackMultiplierFromBreakdown(item, normalizedMode)
+  );
 
   const explicitPcCost = Number(
     rawItem.pcCost ?? rawItem.pieceCost ?? rawItem.perPieceCost ?? 0
@@ -2562,7 +2584,10 @@ export function calculateInvoiceTotals(
       : grandTotal;
 
   const balanceDue = roundMoney(Math.max(0, grandTotal - normalizedPaid));
-  const paidTowardsCurrentBill = Math.max(0, normalizedPaid - safePreviousBalance);
+  const paidTowardsCurrentBill = Math.max(
+    0,
+    normalizedPaid - safePreviousBalance
+  );
   const newInvoiceBalanceDue =
     paymentMode === "creditAccount"
       ? roundMoney(Math.max(0, currentInvoiceTotal - paidTowardsCurrentBill))
@@ -2931,10 +2956,16 @@ export function buildThermalReceiptData(params: {
     previousBalance,
   } = params;
   const currencySymbol = settings.billing?.currencySymbol || "Rs.";
-  const businessTitle = "SAIFI BUTT TRADERS";
-  const businessAddress = "";
-  const businessPhone = "";
-  const receiptFooter = "Thank you for your business!";
+  const businessTitle =
+    String(settings.company?.name || "").trim().toUpperCase() ||
+    "SAIFI BUTT TRADERS";
+  const businessAddress = String(
+    settings.company?.headOfficeAddress || ""
+  ).trim();
+  const businessPhone = String(settings.company?.phone || "").trim();
+  const receiptFooter =
+    String(settings.company?.invoiceFooterNote || "").trim() ||
+    "Thank you for your business!";
   const resolvedUrduFooter =
     urduFooterLine !== undefined
       ? urduFooterLine.trim()
@@ -2967,7 +2998,9 @@ export function buildThermalReceiptData(params: {
     Math.max(
       0,
       Number(
-        invoice.totals?.balanceDue ?? invoice.balanceDue ?? grandTotal - paidAmount
+        invoice.totals?.balanceDue ??
+          invoice.balanceDue ??
+          grandTotal - paidAmount
       )
     )
   );
@@ -3790,7 +3823,10 @@ export function print80mmReceipt(receipt: ThermalReceiptData): boolean {
 
   const waitFontsAndPrint = async () => {
     try {
-      if (iframeDoc.fonts && typeof iframeDoc.fonts.ready?.then === "function") {
+      if (
+        iframeDoc.fonts &&
+        typeof iframeDoc.fonts.ready?.then === "function"
+      ) {
         await Promise.race([
           iframeDoc.fonts.ready,
           new Promise((resolve) => setTimeout(resolve, 900)),
