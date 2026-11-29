@@ -37,21 +37,29 @@ import {
   buildOrderReturnPayload,
   buildSearchSuggestions,
   buildWarehouseNameMap,
-  computeHistoryKpiSummary,
+  computeOverallBusinessPeriodSummary,
+  computePaginationMeta,
   computeSavedCustomerStats,
   DateRangeFilter,
   deleteInvoiceById,
   executeOrderReturnDispatch,
+  extractAvailableMonthsAndYears,
   extractDueAmount,
   extractGrandTotal,
   extractPaidAmount,
   filterAndSortIndexedInvoices,
   formatInvoiceDate,
   formatPaymentModeLabel,
+  getCurrentMonthKey,
+  getCurrentYearKey,
+  getHistoryChipStyle,
+  getHistoryInputStyle,
+  getHistoryPanelStyle,
   IndexedInvoice,
   indexInvoices,
   loadPersistedInvoices,
   OrderReturnDeletePayload,
+  OverallBusinessPeriodMode,
   paginateIndexedInvoices,
   persistInvoices,
   resolveActiveCustomerDetail,
@@ -73,32 +81,6 @@ interface InvoiceHistoryUiProps {
   onReturnOrderAndDeleteInvoice?: (
     payload: OrderReturnDeletePayload
   ) => void | Promise<void>;
-}
-
-function getPanelStyle(): React.CSSProperties {
-  return {
-    background:
-      "linear-gradient(180deg, rgba(15, 23, 42, 0.96) 0%, rgba(10, 16, 30, 0.98) 100%)",
-    border: "1px solid rgba(56, 189, 248, 0.18)",
-    borderRadius: "12px",
-  };
-}
-
-function getChipStyle(): React.CSSProperties {
-  return {
-    backgroundColor: "rgba(15, 23, 42, 0.88)",
-    border: "1px solid rgba(148, 163, 184, 0.18)",
-    borderRadius: "8px",
-  };
-}
-
-function getInputStyle(): React.CSSProperties {
-  return {
-    backgroundColor: "#090f1d",
-    color: "#f1f5f9",
-    border: "1px solid rgba(148, 163, 184, 0.22)",
-    borderRadius: "8px",
-  };
 }
 
 export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
@@ -130,6 +112,15 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
   const availablePaymentModes = useMemo(
     () => getAvailablePaymentModes(settings),
     [settings]
+  );
+
+  const [overallPeriodMode, setOverallPeriodMode] =
+    useState<OverallBusinessPeriodMode>("ALL_TIME");
+  const [selectedMonthKey, setSelectedMonthKey] = useState<string>(() =>
+    getCurrentMonthKey()
+  );
+  const [selectedYearKey, setSelectedYearKey] = useState<string>(() =>
+    getCurrentYearKey()
   );
 
   const [search, setSearch] = useState<string>("");
@@ -312,9 +303,37 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
     [invoices]
   );
 
-  const savedCustomerStats = useMemo(
-    () => computeSavedCustomerStats(indexedInvoices, selectedWarehouseId),
+  const availablePeriods = useMemo(
+    () => extractAvailableMonthsAndYears(indexedInvoices, selectedWarehouseId),
     [indexedInvoices, selectedWarehouseId]
+  );
+
+  const overallKpiSummary = useMemo(
+    () =>
+      computeOverallBusinessPeriodSummary({
+        indexedInvoices,
+        selectedWarehouseId,
+        mode: overallPeriodMode,
+        selectedMonthKey,
+        selectedYearKey,
+      }),
+    [
+      indexedInvoices,
+      selectedWarehouseId,
+      overallPeriodMode,
+      selectedMonthKey,
+      selectedYearKey,
+    ]
+  );
+
+  const savedCustomerStats = useMemo(
+    () =>
+      computeSavedCustomerStats(
+        indexedInvoices,
+        selectedWarehouseId,
+        dateRangeFilter
+      ),
+    [indexedInvoices, selectedWarehouseId, dateRangeFilter]
   );
 
   const searchSuggestions = useMemo(
@@ -360,11 +379,12 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
     ]
   );
 
-  const totalPages = Math.max(
-    1,
-    Math.ceil(filteredIndexedInvoices.length / pageSize)
-  );
-  const safePage = Math.min(currentPage, totalPages);
+  const { safePageSize, totalPages, safePage, rangeStart, rangeEnd } =
+    computePaginationMeta(
+      filteredIndexedInvoices.length,
+      currentPage,
+      pageSize
+    );
 
   useEffect(() => {
     if (currentPage !== safePage) {
@@ -373,13 +393,9 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
   }, [currentPage, safePage]);
 
   const paginatedInvoices = useMemo<IndexedInvoice[]>(
-    () => paginateIndexedInvoices(filteredIndexedInvoices, safePage, pageSize),
-    [filteredIndexedInvoices, safePage, pageSize]
-  );
-
-  const kpiSummary = useMemo(
-    () => computeHistoryKpiSummary(filteredIndexedInvoices),
-    [filteredIndexedInvoices]
+    () =>
+      paginateIndexedInvoices(filteredIndexedInvoices, safePage, safePageSize),
+    [filteredIndexedInvoices, safePage, safePageSize]
   );
 
   const pendingReturnPreview = useMemo(() => {
@@ -461,11 +477,6 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
     }
   };
 
-  const activeWarehouseLabel =
-    selectedWarehouseId === "ALL"
-      ? "All Warehouses"
-      : warehouseNameMap[selectedWarehouseId] || selectedWarehouseId;
-
   const renderSortIcon = (field: SortField) => {
     if (sortField !== field) {
       return <ArrowUpDown className="h-2.5 w-2.5 opacity-55 shrink-0" />;
@@ -477,12 +488,9 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
     );
   };
 
-  const rangeStart =
-    filteredIndexedInvoices.length === 0 ? 0 : (safePage - 1) * pageSize + 1;
-  const rangeEnd = Math.min(
-    safePage * pageSize,
-    filteredIndexedInvoices.length
-  );
+  const panelStyle = getHistoryPanelStyle();
+  const chipStyle = getHistoryChipStyle();
+  const inputStyle = getHistoryInputStyle();
 
   return (
     <div className="invoice-history-ui h-full w-full flex flex-col gap-2.5 overflow-visible text-slate-100 select-text">
@@ -546,59 +554,29 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
         </div>
       )}
 
+      {/* Main Summary & Filter Panel (No Top Patti) */}
       <div
-        style={getPanelStyle()}
+        style={panelStyle}
         className="relative z-20 overflow-visible shrink-0 shadow-lg"
       >
         <span className="absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-cyan-400 via-sky-500 to-emerald-400 rounded-t-xl" />
 
-        <div
-          style={{ borderBottom: "1px solid rgba(148, 163, 184, 0.14)" }}
-          className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 bg-slate-900/50 rounded-t-xl"
-        >
-          <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            <span className="h-2 w-2 rounded-full bg-cyan-400 shrink-0" />
-            <h1 className="text-xs font-bold uppercase tracking-wider text-slate-100 truncate">
-              Invoice History & Customer Profit
-            </h1>
-            <span
-              style={getChipStyle()}
-              className="px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300 whitespace-nowrap"
-            >
-              {activeWarehouseLabel}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            {hasCustomSort && (
-              <button
-                type="button"
-                onClick={handleResetSort}
-                className="rounded-md bg-slate-800/90 border border-slate-700 px-2 py-0.5 font-mono text-[10px] text-slate-300 hover:text-white cursor-pointer whitespace-nowrap"
-              >
-                Sort: {sortField} {sortDirection === "ASC" ? "↑" : "↓"} · Reset
-              </button>
-            )}
-            <span className="rounded-md bg-cyan-500/15 border border-cyan-400/25 px-2 py-0.5 font-mono text-[10px] font-bold tabular-nums text-cyan-300 whitespace-nowrap">
-              {filteredIndexedInvoices.length} / {invoices.length} Invoices
-            </span>
-          </div>
-        </div>
-
+        {/* 6 KPI Cards driven by Overall Business Period */}
         <div
           style={{ borderBottom: "1px solid rgba(148, 163, 184, 0.14)" }}
           className="p-2.5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2"
         >
           <div
-            style={getChipStyle()}
+            style={chipStyle}
             className="px-2.5 py-2 flex items-center justify-between gap-1.5 min-w-0"
           >
             <div className="min-w-0">
               <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400 truncate">
-                Billed Amount
+                Billed ({overallKpiSummary.periodLabel})
               </div>
               <div className="mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums text-slate-100 truncate">
-                {currencySymbol} {kpiSummary.billedAmount.toLocaleString()}
+                {currencySymbol}{" "}
+                {overallKpiSummary.billedAmount.toLocaleString()}
               </div>
             </div>
             <Coins className="h-3.5 w-3.5 text-cyan-400/80 shrink-0" />
@@ -606,28 +584,29 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
 
           <div
             className={`px-2.5 py-2 rounded-lg border flex items-center justify-between gap-1.5 min-w-0 ${
-              kpiSummary.realizedProfit >= 0
+              overallKpiSummary.realizedProfit >= 0
                 ? "bg-emerald-500/10 border-emerald-400/35"
                 : "bg-rose-500/12 border-rose-400/40"
             }`}
           >
             <div className="min-w-0">
               <div className="text-[9px] font-bold uppercase tracking-wider text-slate-300 truncate">
-                Realized Profit
+                Profit ({overallKpiSummary.profitMarginPct}%)
               </div>
               <div
                 className={`mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums truncate ${
-                  kpiSummary.realizedProfit >= 0
+                  overallKpiSummary.realizedProfit >= 0
                     ? "text-emerald-300"
                     : "text-rose-300"
                 }`}
               >
-                {currencySymbol} {kpiSummary.realizedProfit.toLocaleString()}
+                {currencySymbol}{" "}
+                {overallKpiSummary.realizedProfit.toLocaleString()}
               </div>
             </div>
             <TrendingUp
               className={`h-3.5 w-3.5 shrink-0 ${
-                kpiSummary.realizedProfit >= 0
+                overallKpiSummary.realizedProfit >= 0
                   ? "text-emerald-400"
                   : "text-rose-400"
               }`}
@@ -635,7 +614,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
           </div>
 
           <div
-            style={getChipStyle()}
+            style={chipStyle}
             className="px-2.5 py-2 flex items-center justify-between gap-1.5 min-w-0"
           >
             <div className="min-w-0">
@@ -643,14 +622,14 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                 Invoices
               </div>
               <div className="mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums text-cyan-300 truncate">
-                {kpiSummary.invoiceCount.toLocaleString()}
+                {overallKpiSummary.invoiceCount.toLocaleString()}
               </div>
             </div>
             <ReceiptText className="h-3.5 w-3.5 text-sky-400/80 shrink-0" />
           </div>
 
           <div
-            style={getChipStyle()}
+            style={chipStyle}
             className="px-2.5 py-2 flex items-center justify-between gap-1.5 min-w-0"
           >
             <div className="min-w-0">
@@ -658,14 +637,14 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                 Items Sold
               </div>
               <div className="mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums text-cyan-300 truncate">
-                {kpiSummary.itemsSold.toLocaleString()}
+                {overallKpiSummary.itemsSold.toLocaleString()}
               </div>
             </div>
             <Hash className="h-3.5 w-3.5 text-cyan-400/80 shrink-0" />
           </div>
 
           <div
-            style={getChipStyle()}
+            style={chipStyle}
             className="px-2.5 py-2 flex items-center justify-between gap-1.5 min-w-0"
           >
             <div className="min-w-0">
@@ -673,14 +652,14 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                 Qty Sold
               </div>
               <div className="mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums text-slate-100 truncate">
-                {kpiSummary.qtySold.toLocaleString()}
+                {overallKpiSummary.qtySold.toLocaleString()}
               </div>
             </div>
             <Package className="h-3.5 w-3.5 text-amber-400/80 shrink-0" />
           </div>
 
           <div
-            style={getChipStyle()}
+            style={chipStyle}
             className="px-2.5 py-2 flex items-center justify-between gap-1.5 min-w-0"
           >
             <div className="min-w-0">
@@ -688,18 +667,20 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                 Tax & Charges
               </div>
               <div className="mt-0.5 font-mono text-xs sm:text-sm font-extrabold tabular-nums text-slate-200 truncate">
-                {currencySymbol} {kpiSummary.taxAndCharges.toLocaleString()}
+                {currencySymbol}{" "}
+                {overallKpiSummary.taxAndCharges.toLocaleString()}
               </div>
             </div>
             <FileText className="h-3.5 w-3.5 text-slate-400 shrink-0" />
           </div>
         </div>
 
-        <div className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 overflow-visible">
+        {/* Unified Action Row: Left = Customer/Table Search & Filters | Right = High-End Overall Period Segmented Control */}
+        <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 overflow-visible">
           <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0 overflow-visible">
             <div
               ref={searchBoxRef}
-              className="relative flex-1 min-w-[220px] max-w-sm overflow-visible"
+              className="relative flex-1 min-w-[210px] max-w-xs overflow-visible"
             >
               <Search className="h-3.5 w-3.5 text-slate-400 left-2.5 top-1/2 -translate-y-1/2 absolute pointer-events-none" />
               <input
@@ -776,7 +757,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                     }
                   }
                 }}
-                style={getInputStyle()}
+                style={inputStyle}
                 className="w-full h-8 pl-8 pr-7 text-xs outline-none focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/25 disabled:opacity-50"
               />
               {search && (
@@ -801,7 +782,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                   <div
                     role="listbox"
                     aria-label="Saved invoice suggestions"
-                    style={getPanelStyle()}
+                    style={panelStyle}
                     className="sbt-history-scroll absolute top-full left-0 right-0 mt-1 max-h-52 overflow-auto z-50 p-1 space-y-0.5 shadow-2xl"
                   >
                     {searchSuggestions.map((item, idx) => {
@@ -846,16 +827,16 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
 
             <div className="flex items-center gap-1.5 shrink-0">
               <Calendar className="h-3.5 w-3.5 text-cyan-400 hidden sm:block shrink-0" />
-              <div className="w-36 [&>div]:w-full [&_select]:w-full [&_select]:h-8 [&_select]:py-0 [&_select]:text-xs">
+              <div className="w-32 [&>div]:w-full [&_select]:w-full [&_select]:h-8 [&_select]:py-0 [&_select]:text-xs">
                 <SelectInput
-                  aria-label="Date range filter"
+                  aria-label="Customer date range filter"
                   value={dateRangeFilter}
                   disabled={locked}
                   onChange={(e) =>
                     setDateRangeFilter(e.target.value as DateRangeFilter)
                   }
                   options={[
-                    { value: "ALL", label: "All Dates" },
+                    { value: "ALL", label: "All Time" },
                     { value: "TODAY", label: "Today" },
                     { value: "LAST_7_DAYS", label: "Last 7 Days" },
                     { value: "LAST_30_DAYS", label: "Last 30 Days" },
@@ -866,7 +847,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
 
             <div className="flex items-center gap-1.5 shrink-0">
               <Filter className="h-3.5 w-3.5 text-cyan-400 hidden sm:block shrink-0" />
-              <div className="w-40 [&>div]:w-full [&_select]:w-full [&_select]:h-8 [&_select]:py-0 [&_select]:text-xs">
+              <div className="w-36 [&>div]:w-full [&_select]:w-full [&_select]:h-8 [&_select]:py-0 [&_select]:text-xs">
                 <SelectInput
                   aria-label="Payment mode filter"
                   value={paymentModeFilter}
@@ -877,7 +858,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                     )
                   }
                   options={[
-                    { value: "ALL", label: "All Payment Modes" },
+                    { value: "ALL", label: "All Modes" },
                     ...availablePaymentModes.map((m) => ({
                       value: m.key,
                       label: m.label,
@@ -901,12 +882,91 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
               </ActionButton>
             )}
           </div>
+
+          {/* High-End ERP Segmented Control for Overall KPI Period */}
+          <div
+            role="group"
+            aria-label="Overall sales and profit period"
+            className="inline-flex items-center h-8 rounded-lg bg-[#090f1d] border border-slate-700/75 p-0.5 shadow-inner shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => setOverallPeriodMode("ALL_TIME")}
+              className={`h-full px-2.5 rounded-md text-[11px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                overallPeriodMode === "ALL_TIME"
+                  ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 shadow-sm"
+                  : "text-slate-400 hover:text-slate-200 border border-transparent"
+              }`}
+            >
+              All Time
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOverallPeriodMode("MONTHLY")}
+              className={`h-full px-2.5 rounded-md text-[11px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                overallPeriodMode === "MONTHLY"
+                  ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 shadow-sm"
+                  : "text-slate-400 hover:text-slate-200 border border-transparent"
+              }`}
+            >
+              Monthly
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOverallPeriodMode("YEARLY")}
+              className={`h-full px-2.5 rounded-md text-[11px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                overallPeriodMode === "YEARLY"
+                  ? "bg-sky-500/20 text-sky-200 border border-sky-400/40 shadow-sm"
+                  : "text-slate-400 hover:text-slate-200 border border-transparent"
+              }`}
+            >
+              Yearly
+            </button>
+
+            {overallPeriodMode === "MONTHLY" && (
+              <>
+                <span className="h-4 w-[1px] bg-slate-800 mx-1" />
+                <select
+                  aria-label="Select business month"
+                  value={selectedMonthKey}
+                  onChange={(e) => setSelectedMonthKey(e.target.value)}
+                  className="h-full px-2 rounded-md bg-slate-900/90 text-[11px] font-mono font-semibold text-emerald-300 outline-none cursor-pointer hover:bg-slate-800"
+                >
+                  {availablePeriods.months.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
+
+            {overallPeriodMode === "YEARLY" && (
+              <>
+                <span className="h-4 w-[1px] bg-slate-800 mx-1" />
+                <select
+                  aria-label="Select business year"
+                  value={selectedYearKey}
+                  onChange={(e) => setSelectedYearKey(e.target.value)}
+                  className="h-full px-2 rounded-md bg-slate-900/90 text-[11px] font-mono font-semibold text-sky-300 outline-none cursor-pointer hover:bg-slate-800"
+                >
+                  {availablePeriods.years.map((y) => (
+                    <option key={y.value} value={y.value}>
+                      {y.label}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
+          </div>
         </div>
       </div>
 
       {activeCustomerDetail && (
         <div
-          style={getPanelStyle()}
+          style={panelStyle}
           className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-3 shrink-0 border-cyan-400/35"
         >
           <div className="flex items-center gap-2 min-w-0">
@@ -921,7 +981,14 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
                 </span>
               )}
               <span className="rounded bg-cyan-500/15 border border-cyan-400/30 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-300 whitespace-nowrap">
-                Margin {activeCustomerDetail.marginPct}%
+                {dateRangeFilter === "ALL"
+                  ? "All Time"
+                  : dateRangeFilter === "TODAY"
+                  ? "Today"
+                  : dateRangeFilter === "LAST_7_DAYS"
+                  ? "Last 7 Days"
+                  : "Last 30 Days"}{" "}
+                · Margin {activeCustomerDetail.marginPct}%
               </span>
             </div>
           </div>
@@ -993,7 +1060,7 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
       )}
 
       <div
-        style={getPanelStyle()}
+        style={panelStyle}
         className="relative z-10 flex-1 min-h-0 flex flex-col overflow-hidden shadow-lg"
       >
         <div className="sbt-history-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
@@ -1314,9 +1381,21 @@ export const InvoiceHistoryUi: React.FC<InvoiceHistoryUiProps> = ({
             </div>
           </div>
 
-          <span className="font-mono text-[10px] tabular-nums text-slate-400">
-            / Search · Esc Reset · Ctrl+P Print 80mm
-          </span>
+          <div className="flex items-center gap-3">
+            {hasCustomSort && (
+              <button
+                type="button"
+                onClick={handleResetSort}
+                className="font-mono text-[10px] text-cyan-300 hover:underline cursor-pointer"
+              >
+                Sort: {sortField} {sortDirection === "ASC" ? "↑" : "↓"} · Reset
+              </button>
+            )}
+            <span className="font-mono text-[10px] tabular-nums text-slate-400">
+              {filteredIndexedInvoices.length} / {invoices.length} Invoices · /
+              Search · Esc Reset · Ctrl+P Print 80mm
+            </span>
+          </div>
         </div>
       </div>
 

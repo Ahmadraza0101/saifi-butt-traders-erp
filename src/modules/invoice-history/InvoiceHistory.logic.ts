@@ -1,3 +1,4 @@
+import React from "react";
 import { PaymentModeKey } from "@/types/erp.types";
 import {
   buildThermalReceiptData,
@@ -14,6 +15,7 @@ export type InvoiceHistorySortKey =
   | "invoice_desc";
 
 export type DateRangeFilter = "ALL" | "TODAY" | "LAST_7_DAYS" | "LAST_30_DAYS";
+export type OverallBusinessPeriodMode = "ALL_TIME" | "MONTHLY" | "YEARLY";
 export type SortField = "DATE" | "TOTAL" | "DUE" | "PROFIT";
 export type SortDirection = "ASC" | "DESC";
 
@@ -43,6 +45,8 @@ export interface IndexedInvoice {
   customerKey: string;
   isNamedCustomer: boolean;
   timeMs: number;
+  monthKey: string;
+  yearKey: string;
   paymentMode: string;
   searchBlob: string;
   itemNamesLower: string[];
@@ -81,8 +85,10 @@ export interface CustomerDetailStat {
 }
 
 export interface HistoryKpiSummary {
+  periodLabel: string;
   billedAmount: number;
   realizedProfit: number;
+  profitMarginPct: number;
   invoiceCount: number;
   itemsSold: number;
   qtySold: number;
@@ -127,6 +133,12 @@ function roundQty(val: unknown): number {
   return Math.round(num * 10000) / 10000;
 }
 
+function safeTimestampMs(dateIso?: string): number {
+  if (!dateIso) return 0;
+  const ts = new Date(dateIso).getTime();
+  return Number.isFinite(ts) ? ts : 0;
+}
+
 export function round2(n: number): number {
   if (!Number.isFinite(n)) return 0;
   return Math.round(n * 100) / 100;
@@ -137,6 +149,78 @@ export function formatHistoryCleanNumber(value: unknown): string {
   if (!Number.isFinite(num)) return "0";
   const rounded = Math.round(num * 1000) / 1000;
   return Object.is(rounded, -0) ? "0" : String(rounded);
+}
+
+export function getCurrentMonthKey(now: Date = new Date()): string {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+}
+
+export function getCurrentYearKey(now: Date = new Date()): string {
+  return String(now.getFullYear());
+}
+
+export function formatMonthKeyLabel(monthKey: string): string {
+  const parts = String(monthKey || "").split("-");
+  if (parts.length !== 2) return monthKey;
+  const year = Number(parts[0]);
+  const monthIdx = Number(parts[1]) - 1;
+  const dt = new Date(year, monthIdx, 1);
+  if (Number.isNaN(dt.getTime())) return monthKey;
+  return dt.toLocaleDateString("en-PK", {
+    month: "short",
+    year: "numeric",
+  });
+}
+
+export function getHistoryPanelStyle(): React.CSSProperties {
+  return {
+    background:
+      "linear-gradient(180deg, rgba(15, 23, 42, 0.96) 0%, rgba(10, 16, 30, 0.98) 100%)",
+    border: "1px solid rgba(56, 189, 248, 0.18)",
+    borderRadius: "12px",
+  };
+}
+
+export function getHistoryChipStyle(): React.CSSProperties {
+  return {
+    backgroundColor: "rgba(15, 23, 42, 0.88)",
+    border: "1px solid rgba(148, 163, 184, 0.18)",
+    borderRadius: "8px",
+  };
+}
+
+export function getHistoryInputStyle(): React.CSSProperties {
+  return {
+    backgroundColor: "#090f1d",
+    color: "#f1f5f9",
+    border: "1px solid rgba(148, 163, 184, 0.22)",
+    borderRadius: "8px",
+  };
+}
+
+export function computePaginationMeta(
+  totalItems: number,
+  currentPage: number,
+  pageSize: number
+): {
+  safePageSize: number;
+  totalPages: number;
+  safePage: number;
+  rangeStart: number;
+  rangeEnd: number;
+} {
+  const safePageSize = Math.max(1, Number(pageSize) || 50);
+  const totalPages = Math.max(1, Math.ceil(totalItems / safePageSize));
+  const safePage = Math.min(Math.max(1, Number(currentPage) || 1), totalPages);
+  const rangeStart = totalItems === 0 ? 0 : (safePage - 1) * safePageSize + 1;
+  const rangeEnd = Math.min(safePage * safePageSize, totalItems);
+  return {
+    safePageSize,
+    totalPages,
+    safePage,
+    rangeStart,
+    rangeEnd,
+  };
 }
 
 export function resolveInvoiceNetAmount(inv: SavedInvoiceRecord): number {
@@ -277,8 +361,13 @@ export function extractTaxAndCharges(inv: SavedInvoiceRecord): number {
   const totalsObj = asRecord(inv.totals);
   const rec = asRecord(inv);
   const tax = Number(
-    totalsObj.taxAmount ?? totalsObj.tax ?? rec.taxAmount ?? 0
+    totalsObj.taxAmount ??
+      totalsObj.salesTaxAmount ??
+      totalsObj.tax ??
+      rec.taxAmount ??
+      0
   );
+  const withholding = Number(totalsObj.withholdingAmount ?? 0);
   const charges = Number(
     totalsObj.deliveryCharges ??
       totalsObj.extraCharges ??
@@ -287,7 +376,9 @@ export function extractTaxAndCharges(inv: SavedInvoiceRecord): number {
       0
   );
   return round2(
-    (Number.isFinite(tax) ? tax : 0) + (Number.isFinite(charges) ? charges : 0)
+    (Number.isFinite(tax) ? tax : 0) +
+      (Number.isFinite(withholding) ? withholding : 0) +
+      (Number.isFinite(charges) ? charges : 0)
   );
 }
 
@@ -417,8 +508,12 @@ export function indexInvoices(invoices: SavedInvoiceRecord[]): IndexedInvoice[] 
       }
     }
 
-    const parsedDate = inv.dateIso ? new Date(inv.dateIso).getTime() : 0;
-    const timeMs = Number.isFinite(parsedDate) ? parsedDate : 0;
+    const timeMs = safeTimestampMs(inv.dateIso);
+    const dt = timeMs > 0 ? new Date(timeMs) : null;
+    const monthKey = dt
+      ? `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}`
+      : "";
+    const yearKey = dt ? String(dt.getFullYear()) : "";
 
     return {
       record: inv,
@@ -429,6 +524,8 @@ export function indexInvoices(invoices: SavedInvoiceRecord[]): IndexedInvoice[] 
       customerKey,
       isNamedCustomer: named,
       timeMs,
+      monthKey,
+      yearKey,
       paymentMode: String(inv.paymentMode || "").toUpperCase(),
       searchBlob: blobParts.join(" "),
       itemNamesLower,
@@ -443,11 +540,15 @@ export function indexInvoices(invoices: SavedInvoiceRecord[]): IndexedInvoice[] 
   });
 }
 
-export function computeSavedCustomerStats(
+export function extractAvailableMonthsAndYears(
   indexedInvoices: IndexedInvoice[],
   selectedWarehouseId: string
-): CustomerDetailStat[] {
-  const map = new Map<string, CustomerDetailStat>();
+): {
+  months: Array<{ value: string; label: string }>;
+  years: Array<{ value: string; label: string }>;
+} {
+  const monthSet = new Set<string>([getCurrentMonthKey()]);
+  const yearSet = new Set<string>([getCurrentYearKey()]);
 
   for (const item of indexedInvoices) {
     if (
@@ -455,6 +556,124 @@ export function computeSavedCustomerStats(
       selectedWarehouseId !== "ALL" &&
       item.warehouseId !== selectedWarehouseId
     ) {
+      continue;
+    }
+    if (item.monthKey) monthSet.add(item.monthKey);
+    if (item.yearKey) yearSet.add(item.yearKey);
+  }
+
+  const months = Array.from(monthSet)
+    .sort((a, b) => b.localeCompare(a))
+    .map((m) => ({
+      value: m,
+      label: formatMonthKeyLabel(m),
+    }));
+
+  const years = Array.from(yearSet)
+    .sort((a, b) => b.localeCompare(a))
+    .map((y) => ({
+      value: y,
+      label: y,
+    }));
+
+  return { months, years };
+}
+
+/**
+ * Overall Business Sales & Profit Calculator for the top KPI cards.
+ * Supports:
+ * - "ALL_TIME": Complete business sales & profit across all saved invoices
+ * - "MONTHLY": Specific month (e.g., "2026-11") sales & profit
+ * - "YEARLY": Specific year (e.g., "2026") sales & profit
+ */
+export function computeOverallBusinessPeriodSummary(params: {
+  indexedInvoices: IndexedInvoice[];
+  selectedWarehouseId: string;
+  mode: OverallBusinessPeriodMode;
+  selectedMonthKey: string;
+  selectedYearKey: string;
+}): HistoryKpiSummary {
+  const {
+    indexedInvoices,
+    selectedWarehouseId,
+    mode,
+    selectedMonthKey,
+    selectedYearKey,
+  } = params;
+
+  let billedAmount = 0;
+  let realizedProfit = 0;
+  let invoiceCount = 0;
+  let itemsSold = 0;
+  let qtySold = 0;
+  let taxAndCharges = 0;
+
+  for (const item of indexedInvoices) {
+    if (
+      selectedWarehouseId &&
+      selectedWarehouseId !== "ALL" &&
+      item.warehouseId !== selectedWarehouseId
+    ) {
+      continue;
+    }
+
+    if (mode === "MONTHLY" && item.monthKey !== selectedMonthKey) {
+      continue;
+    }
+
+    if (mode === "YEARLY" && item.yearKey !== selectedYearKey) {
+      continue;
+    }
+
+    billedAmount += item.grandTotal;
+    realizedProfit += item.profit;
+    invoiceCount += 1;
+    itemsSold += item.itemsCount;
+    qtySold += item.qtySold;
+    taxAndCharges += item.taxAndCharges;
+  }
+
+  const roundedSales = round2(billedAmount);
+  const roundedProfit = round2(realizedProfit);
+  const profitMarginPct =
+    roundedSales > 0 ? round2((roundedProfit / roundedSales) * 100) : 0;
+
+  const periodLabel =
+    mode === "MONTHLY"
+      ? formatMonthKeyLabel(selectedMonthKey)
+      : mode === "YEARLY"
+      ? `Year ${selectedYearKey}`
+      : "All Time";
+
+  return {
+    periodLabel,
+    billedAmount: roundedSales,
+    realizedProfit: roundedProfit,
+    profitMarginPct,
+    invoiceCount,
+    itemsSold,
+    qtySold: round2(qtySold),
+    taxAndCharges: round2(taxAndCharges),
+  };
+}
+
+export function computeSavedCustomerStats(
+  indexedInvoices: IndexedInvoice[],
+  selectedWarehouseId: string,
+  dateRangeFilter: DateRangeFilter = "ALL"
+): CustomerDetailStat[] {
+  const map = new Map<string, CustomerDetailStat>();
+  const minDateMs = getDateWindowStartMs(dateRangeFilter);
+
+  for (const item of indexedInvoices) {
+    if (
+      selectedWarehouseId &&
+      selectedWarehouseId !== "ALL" &&
+      item.warehouseId !== selectedWarehouseId
+    ) {
+      continue;
+    }
+    if (minDateMs !== null && item.timeMs < minDateMs) {
       continue;
     }
     if (!item.isNamedCustomer || !item.customerKey) continue;
@@ -677,9 +896,15 @@ export function computeHistoryKpiSummary(
     taxAndCharges += item.taxAndCharges;
   }
 
+  const roundedSales = round2(billedAmount);
+  const roundedProfit = round2(realizedProfit);
+
   return {
-    billedAmount: round2(billedAmount),
-    realizedProfit: round2(realizedProfit),
+    periodLabel: "Filtered",
+    billedAmount: roundedSales,
+    realizedProfit: roundedProfit,
+    profitMarginPct:
+      roundedSales > 0 ? round2((roundedProfit / roundedSales) * 100) : 0,
     invoiceCount: filteredIndexedInvoices.length,
     itemsSold,
     qtySold: round2(qtySold),
@@ -784,8 +1009,8 @@ export function filterInvoices(
     }
 
     if (fromMs !== null || toMs !== null) {
-      const invTs = inv.dateIso ? new Date(inv.dateIso).getTime() : NaN;
-      if (!Number.isNaN(invTs)) {
+      const invTs = safeTimestampMs(inv.dateIso);
+      if (invTs > 0) {
         if (fromMs !== null && invTs < fromMs) return false;
         if (toMs !== null && invTs > toMs) return false;
       }
@@ -817,10 +1042,7 @@ export function filterInvoices(
 
   return [...matched].sort((a, b) => {
     if (sortBy === "date_asc") {
-      return (
-        (a.dateIso ? new Date(a.dateIso).getTime() : 0) -
-        (b.dateIso ? new Date(b.dateIso).getTime() : 0)
-      );
+      return safeTimestampMs(a.dateIso) - safeTimestampMs(b.dateIso);
     }
     if (sortBy === "amount_desc") {
       return resolveInvoiceNetAmount(b) - resolveInvoiceNetAmount(a);
@@ -835,10 +1057,7 @@ export function filterInvoices(
         { numeric: true }
       );
     }
-    return (
-      (b.dateIso ? new Date(b.dateIso).getTime() : 0) -
-      (a.dateIso ? new Date(a.dateIso).getTime() : 0)
-    );
+    return safeTimestampMs(b.dateIso) - safeTimestampMs(a.dateIso);
   });
 }
 
@@ -856,9 +1075,7 @@ export function calculateInvoiceHistorySummary(
       totalSalesAmount + resolveInvoiceNetAmount(inv)
     );
     totalTaxAndCharges = roundMoney(
-      totalTaxAndCharges +
-        Number(inv.totals?.salesTaxAmount || 0) +
-        Number(inv.totals?.withholdingAmount || 0)
+      totalTaxAndCharges + extractTaxAndCharges(inv)
     );
     totalReceivableDue = roundMoney(
       totalReceivableDue + resolveInvoiceBalanceDue(inv)
